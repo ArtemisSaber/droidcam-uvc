@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Phone Webcam
+Comment=Preview and adjust the DroidCam phone camera
+Exec=/usr/local/bin/droidcam-uvc-gui
+Icon=camera-web
+Categories=AudioVideo;Video;Qt;
+Keywords=DroidCam;webcam;camera;iPhone;

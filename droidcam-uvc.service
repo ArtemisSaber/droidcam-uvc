@@ -1,0 +1,32 @@
+[Unit]
+Description=DroidCam phone camera as a USB webcam
+
+[Service]
+# Settings are in /etc/droidcam-uvc.conf and apply live.
+ExecStartPre=+/usr/bin/modprobe vhci_hcd
+ExecStart=/usr/local/bin/droidcam-uvc -c /etc/droidcam-uvc.conf
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=droidcam-uvc
+
+# Root is only used to plug in the virtual device. The program then splits into two
+# processes with their own users and seccomp filters; see common.h.
+KillMode=mixed
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

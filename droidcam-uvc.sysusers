@@ -1,0 +1,3 @@
+# Two users, so the side that handles network data can't signal or trace the side that holds the USB port.
+u droidcam-uvc     - "DroidCam webcam (USB side)"
+u droidcam-uvc-net - "DroidCam webcam (phone side)"

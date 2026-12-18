@@ -1,0 +1,16 @@
+# The kernel refuses to suspend while a USB/IP device is attached, so the
+# webcam is unplugged before sleep and plugged back in afterwards.
+[Unit]
+Description=Unplug the DroidCam webcam during sleep
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/systemctl is-active --quiet droidcam-uvc.service
+ExecStart=/usr/bin/systemctl stop droidcam-uvc.service
+ExecStop=/usr/bin/systemctl --no-block start droidcam-uvc.service
+
+[Install]
+WantedBy=sleep.target

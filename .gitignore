@@ -5,3 +5,4 @@
 /build/
 *.AppImage
 __pycache__/
+/face.o

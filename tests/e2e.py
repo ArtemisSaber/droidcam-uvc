@@ -23,7 +23,8 @@ def wait_for(what, seconds=8):
 
 class Phone:
     """DroidCam, as far as the PC can tell. Sends the fixture of the size it is asked for."""
-    def __init__(self, v5=True, damaged=False):
+    def __init__(self, v5=True, damaged=False, face=False):
+        self.face = face                                   # a drawn face, whatever size is asked for
         self.v5, self.damaged, self.requests, self.open = v5, damaged, [], 0
         self.s = socket.create_server(('127.0.0.1', 0)); self.port = self.s.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
@@ -41,7 +42,8 @@ class Phone:
                 req = c.recv(256).decode(); self.requests.append(req)
                 new = req.startswith('GET /v5/video/jpg/')
                 if new and not self.v5: return
-                with open(f"{ROOT}/tests/fixtures/{re.search(r'jpg/([0-9]+x[0-9]+)', req)[1]}.jpg", 'rb') as f: jpg = f.read()
+                name = 'face' if self.face else re.search(r'jpg/([0-9]+x[0-9]+)', req)[1]
+                with open(f'{ROOT}/tests/fixtures/{name}.jpg', 'rb') as f: jpg = f.read()
                 if not new: c.sendall(bytes(9))
                 n = 0
                 while True:
@@ -140,6 +142,45 @@ class PipeWireCamera(Case):
         self.conf(phone, RESOLUTION='480p', ROTATE=180)
         self.assertLogged('rotate 180')
         self.assertQuarters(self.view('yuyv', 640, 480)[1], 640, 480, [WHITE, BLUE, GREEN, RED])
+
+    def test_center_stage(self):
+        def person(pic, w, h):                             # hair and clothes are darker than the wall
+            dark = [i % w for i in range(0, w * h, 7) if pic[i * 2] < 100]
+            return sum(dark) / len(dark) / w, len(dark) * 7 / (w * h)
+        phone = self.phone(face=True); p = self.camera(phone)
+        x, size = person(self.view('yuyv', 1280, 720)[1], 1280, 720)
+        self.assertAlmostEqual(x, 0.70, delta=0.02); self.assertIn('1280x720', phone.requests[-1])
+        self.conf(phone, CENTER_STAGE='yes'); self.assertLogged('center stage yes'); self.assertLogged('offered again')
+        self.assertEqual(self.view('mjpeg', 1920, 1080, seconds=1)[0], 0, 'at most 720p')
+        n, pic = self.view('yuyv', 1280, 720, seconds=6)
+        near_x, near_size = person(pic, 1280, 720)
+        self.assertGreater(n, 60); self.assertLess(near_x, x - 0.05); self.assertGreater(near_size, size * 1.3)
+        self.assertIn('1920x1080', phone.requests[-1])     # more detail than the app gets, to zoom into
+        self.assertIsNone(p.poll())
+
+    def test_stabilize(self):
+        phone = self.phone(); p = self.camera(phone, STABILIZE='yes', ROTATE=180)
+        n, pic = self.view('yuyv', 1280, 720)
+        self.assertGreater(n, 15); self.assertQuarters(pic, 1280, 720, [WHITE, BLUE, GREEN, RED])
+        self.assertIn('1920x1080', phone.requests[-1]); self.assertIsNone(p.poll())
+
+    def test_upright(self):
+        phone = self.phone(); self.camera(phone, ROTATE=90); self.assertLogged('offered again')
+        self.assertQuarters(self.view('yuyv', 720, 1280)[1], 720, 1280, [BLUE, RED, WHITE, GREEN])
+        self.assertIn('1280x720', phone.requests[-1])
+        self.assertEqual(jpeg_size(self.view('mjpeg', 1080, 1920)[1]), (1080, 1920))
+        self.assertEqual(self.view('yuyv', 1280, 720, seconds=1)[0], 0, 'only upright sizes are offered')
+        self.conf(phone, ROTATE=90, FILL='yes'); self.assertTrue(wait_for(lambda: self.log().count('offered again') == 2))
+        self.assertQuarters(self.view('yuyv', 1280, 720)[1], 1280, 720, [BLUE, RED, WHITE, GREEN])
+
+    def test_auto_rotate(self):
+        phone = self.phone(face=True); p = self.camera(phone, ROTATE=180, AUTO_ROTATE='yes')
+        before = self.view('yuyv', 640, 480, seconds=1)[1]; after = self.view('yuyv', 640, 480, seconds=5)[1]
+        self.assertLogged('turned by 0 degrees'); self.assertEqual(self.log().count('turned it'), 1)
+        def person(pic):                                   # the middle of what is darker than the wall, without the black bars
+            dark = [i % 640 for i in range(640 * 70, 640 * 410) if pic[i * 2] < 100]; return sum(dark) / len(dark) / 640
+        self.assertAlmostEqual(person(before), 0.3, delta=0.03); self.assertAlmostEqual(person(after), 0.7, delta=0.03)
+        self.assertIsNone(p.poll())
 
     def test_older_droidcam(self):
         phone = self.phone(v5=False); self.camera(phone)
@@ -263,6 +304,11 @@ class UsbCamera(Case):
         self.camera(self.phone()); usb = self.plugged()
         usb.choose(2, 2, 30)                               # YUYV 640x480
         self.assertQuarters(list(usb.pictures(2))[-1], 640, 480, [RED, GREEN, BLUE, WHITE])
+
+    def test_upright(self):
+        self.camera(self.phone(), ROTATE=270, CENTER_STAGE='yes', STABILIZE='yes'); usb = self.plugged()
+        usb.choose(2, 1, 30)                               # YUYV 720x1280
+        self.assertQuarters(list(usb.pictures(2))[-1], 720, 1280, [GREEN, WHITE, RED, BLUE])
 
     def test_sleep(self):
         p = self.camera(self.phone()); usb = self.plugged(); usb.get(0x80, 6, 0x0100, 0, 18)

@@ -33,7 +33,7 @@ static bool streaming;
 static int want_fmt = FMT_MJPEG, want_size, want_fps = 30;
 static uint32_t gen;             /* changes whenever an application starts, stops or changes format */
 static uint8_t *slot; static size_t slot_len;          /* newest complete picture */
-static struct mode_msg cur = { ANY_SIZE, 0 }, next = { ANY_SIZE, 0 };   /* next is applied once nobody is watching */
+static struct mode_msg cur = { ANY_SIZE, 0, 0 }, next = { ANY_SIZE, 0, 0 };   /* next is applied once nobody is watching */
 
 static void stop(int code) { exit_code = code; pw_main_loop_quit(loop); }
 
@@ -145,7 +145,7 @@ static const struct pw_stream_events stream_events = {
 
 static void plug_in(void)
 {
-    if (cur.only != ANY_SIZE) want_size = cur.only;    /* the preview follows the chosen size */
+    want_size = like_size(cur.only, cur.tall, want_size);    /* the preview follows the chosen size */
     stream = pw_stream_new(core, "droidcam", pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Camera",
         PW_KEY_MEDIA_CLASS, "Video/Source", PW_KEY_NODE_NAME, "droidcam",
@@ -156,7 +156,7 @@ static void plug_in(void)
     const struct spa_pod *p[2 * NSIZES]; int n = 0;
     for (int i = 0; i < NSIZES; i++)
         for (int f = FMT_YUYV; f >= FMT_MJPEG; f--)
-            if (cur.only == ANY_SIZE || cur.only == i) p[n++] = offer(&b, f, i);
+            if (offered(cur.only, cur.tall, i)) p[n++] = offer(&b, f, i);
     int r = pw_stream_connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
                               PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS, p, n);
     if (r < 0) { errno = -r; die("pw_stream_connect"); }

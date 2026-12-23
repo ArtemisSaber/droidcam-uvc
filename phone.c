@@ -4,6 +4,7 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -29,8 +30,9 @@ static int default_port, frames_fd;
 
 /* ---------- settings, re-read live from the config file by the control thread ---------- */
 static const char *g_conf;
-struct view { int rot; bool mirror, fill; };
-struct settings { char host[256]; int port; struct view view; int only, fps; };   /* fps 0 = any */
+struct view { int rot; bool mirror, fill, center, steady; struct box crop; double roll; };
+                                 /* crop, turned by roll: the part to show, before mirroring; w 0 = all */
+struct settings { char host[256]; int port; struct view view; bool auto_rot; int only, fps; };   /* fps 0 = any */
 static struct settings g_set = { .only = ANY_SIZE };         /* guarded by mtx */
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER, start_gate = PTHREAD_MUTEX_INITIALIZER;
 static sem_t started;
@@ -46,6 +48,15 @@ static void wait_for_sandbox(void)
 static struct settings get_settings(void)
 {
     pthread_mutex_lock(&mtx); struct settings s = g_set; pthread_mutex_unlock(&mtx); return s;
+}
+
+/* What the camera offers. Center stage enlarges a part of a 1080p picture, so 1080p would only be blurry.
+ * A picture turned a quarter turn is offered upright, unless it is to be cropped to a wide one. */
+static struct mode_msg mode_for(const struct settings *s)
+{
+    int only = s->only;
+    if (s->view.center) only = only == ANY_SIZE ? UP_TO_720P : only == LARGEST ? 0 : only;
+    return (struct mode_msg){ only, s->fps, s->view.rot % 180 && !s->view.fill };
 }
 
 static int64_t now_ms(void)
@@ -81,15 +92,23 @@ static void load_settings(void)
             else n.view.rot = ((r % 360) + 360) % 360;
         } else if (!strcmp(key, "MIRROR")) n.view.mirror = yes(val);
         else if (!strcmp(key, "FILL")) n.view.fill = yes(val);
+        else if (!strcmp(key, "CENTER_STAGE")) n.view.center = yes(val);
+        else if (!strcmp(key, "AUTO_ROTATE")) n.auto_rot = yes(val);
+        else if (!strcmp(key, "STABILIZE")) n.view.steady = yes(val);
         else if (!strcmp(key, "RESOLUTION"))
-            for (int i = 0; i < NSIZES; i++) if (atoi(val) == sizes[i].h) n.only = i;      /* "1080p"; else auto */
+            for (int i = 0; i < NWIDE; i++) if (atoi(val) == sizes[i].h) n.only = i;      /* "1080p"; else auto */
     }
     fclose(f);
-    pthread_mutex_lock(&mtx); g_set = n; pthread_mutex_unlock(&mtx);
+    static int file_rot = -1; const int rot = n.view.rot;
+    pthread_mutex_lock(&mtx);
+    if (n.auto_rot && g_set.auto_rot && rot == file_rot) n.view.rot = g_set.view.rot;      /* found by itself since */
+    g_set = n; file_rot = rot;
+    pthread_mutex_unlock(&mtx);
     char res[16] = "auto"; if (n.only != ANY_SIZE) snprintf(res, sizeof res, "%dp", sizes[n.only].h);
     char fps[16] = "auto"; if (n.fps) snprintf(fps, sizeof fps, "%d", n.fps);
-    logmsg("settings: phone %s, port %d, rotate %d, mirror %s, fill %s, resolution %s, fps %s", *n.host ? n.host : "USB only",
-           n.port, n.view.rot, n.view.mirror ? "yes" : "no", n.view.fill ? "yes" : "no", res, fps);
+    logmsg("settings: phone %s, port %d, rotate %d%s, mirror %s, fill %s, center stage %s, stabilize %s, resolution %s, fps %s", *n.host ? n.host : "USB only",
+           n.port, n.view.rot, n.auto_rot ? " (automatic)" : "", n.view.mirror ? "yes" : "no", n.view.fill ? "yes" : "no",
+           n.view.center ? "yes" : "no", n.view.steady ? "yes" : "no", res, fps);
 }
 
 /* ---------- state shared between the two threads ---------- */
@@ -145,16 +164,16 @@ __asm__(".section .rodata\n"
 
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-/* Turn clockwise by rot degrees, then optionally mirror left-right. */
-static void orient(const uint8_t *src, int sw, int sh, uint8_t *dst, int rot, bool mirror)
+/* Turn clockwise by rot degrees, then optionally mirror left-right. src may be part of a picture stride pixels wide. */
+static void orient_part(const uint8_t *src, int stride, int sw, int sh, uint8_t *dst, int rot, bool mirror)
 {
     int dw = rot % 180 ? sh : sw, dh = rot % 180 ? sw : sh;
     ptrdiff_t dx, dy, o;         /* steps in src for one step right / down in dst */
     switch (rot) {
-    case 90:  dx = -(ptrdiff_t)sw; dy = 1;   o = (ptrdiff_t)sw * (sh - 1); break;
-    case 180: dx = -1; dy = -(ptrdiff_t)sw;  o = (ptrdiff_t)sw * sh - 1; break;
-    case 270: dx = sw; dy = -1;              o = sw - 1; break;
-    default:  dx = 1;  dy = sw;              o = 0;
+    case 90:  dx = -(ptrdiff_t)stride; dy = 1; o = (ptrdiff_t)stride * (sh - 1); break;
+    case 180: dx = -1; dy = -(ptrdiff_t)stride; o = (ptrdiff_t)stride * (sh - 1) + sw - 1; break;
+    case 270: dx = stride; dy = -1;             o = sw - 1; break;
+    default:  dx = 1;  dy = stride;             o = 0;
     }
     if (mirror) { o += dx * (dw - 1); dx = -dx; }
     for (int by = 0; by < dh; by += 32)                 /* blocks keep this cache friendly */
@@ -168,6 +187,11 @@ static void orient(const uint8_t *src, int sw, int sh, uint8_t *dst, int rot, bo
             }
 }
 
+static void orient(const uint8_t *src, int sw, int sh, uint8_t *dst, int rot, bool mirror)
+{
+    orient_part(src, sw, sw, sh, dst, rot, mirror);
+}
+
 /* Size the picture takes in a dw x dh frame: inside it, or covering it when fill is set. */
 static void fit_size(int sw, int sh, int dw, int dh, bool fill, int *w, int *h)
 {
@@ -177,32 +201,52 @@ static void fit_size(int sw, int sh, int dw, int dh, bool fill, int *w, int *h)
     if (*h < 1) *h = 1;
 }
 
-/* Scale src to w x h and centre it in dst: black borders if smaller, cropped if larger. */
-static bool place(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh, int w, int h)
+/* Scale part r of src (in pixels, fractions too, so a slow move is smooth) to w x h and centre it in dst:
+ * black borders if smaller, cropped if larger. With flip, src is seen mirrored left-right, and r counts that way.
+ * roll turns r around its middle, clockwise. Rows are scaled sideways first, then combined; both steps
+ * stay simple with a small roll: it moves every row a bit further, and makes columns start at different rows. */
+static bool place(const uint8_t *src, int sw, int sh, bool flip, struct box r, double roll, uint8_t *dst, int dw, int dh, int w, int h)
 {
-    int ox = (dw - w) / 2, oy = (dh - h) / 2;
-    int x0 = ox < 0 ? 0 : ox, x1 = ox + w > dw ? dw : ox + w;
-    int y0 = oy < 0 ? 0 : oy, y1 = oy + h > dh ? dh : oy + h;
-    struct { int a, b, f; } *m = malloc(sizeof *m * (x1 - x0));
-    if (!m) return false;
-    for (int x = x0; x < x1; x++) {
-        int64_t f = (int64_t)(x - ox) * (sw - 1) * 256 / (w > 1 ? w - 1 : 1);
-        int i = f >> 8; m[x - x0].a = i * 3; m[x - x0].b = (i + 1 < sw ? i + 1 : i) * 3; m[x - x0].f = f & 255;
-    }
+    const int ox = (dw - w) / 2, oy = (dh - h) / 2;
+    const int x0 = ox < 0 ? 0 : ox, x1 = ox + w > dw ? dw : ox + w;
+    const int y0 = oy < 0 ? 0 : oy, y1 = oy + h > dh ? dh : oy + h, n = (x1 - x0) * 3;
+    const double kx = w > 1 ? (r.w - 1) / (w - 1) : 0, ky = h > 1 ? (r.h - 1) / (h - 1) : 0;
+    const double mx = r.x + (r.w - 1) / 2, my = r.y + (r.h - 1) / 2, s = sin(roll), c = cos(roll);
+    const double left = (x0 - ox - (w - 1) / 2.) * kx, top = (y0 - oy - (h - 1) / 2.) * ky;     /* from the middle of r */
+    const int nrows = fabs(s) * n / 3 * kx + 4;        /* rows of src one row of dst can touch, and a spare */
+    uint16_t *rows = malloc(sizeof *rows * n * nrows); int *have = malloc(sizeof *have * nrows), *down = malloc(sizeof *down * n);
+    if (!rows || !have || !down) { free(rows); free(have); free(down); return false; }
+    for (int i = 0; i < nrows; i++) have[i] = -1;
+    for (int x = 0; x < n; x++) down[x] = lround(s * (left + x / 3 * kx) * 65536);
     if (w < dw || h < dh) memset(dst, 0, (size_t)dw * dh * 3);
     for (int y = y0; y < y1; y++) {
-        int64_t f = (int64_t)(y - oy) * (sh - 1) * 256 / (h > 1 ? h - 1 : 1);
-        int i = f >> 8, v = f & 255;
-        const uint8_t *r0 = src + (size_t)i * sw * 3, *r1 = i + 1 < sh ? r0 + (size_t)sw * 3 : r0;
-        uint8_t *d = dst + ((size_t)y * dw + x0) * 3;
-        for (int x = 0; x < x1 - x0; x++) {
-            int a = m[x].a, b = m[x].b, u = m[x].f;
-            for (int c = 0; c < 3; c++)
-                *d++ = ((r0[a+c] * (256 - u) + r0[b+c] * u) * (256 - v)
-                      + (r1[a+c] * (256 - u) + r1[b+c] * u) * v) >> 16;
+        const int at = lround((my + c * (top + (y - y0) * ky)) * 65536) + 128;
+        uint8_t *restrict d = dst + ((size_t)y * dw + x0) * 3;
+        for (int x = 0, end; x < n; x = end) {         /* pieces that lie between the same two rows of src */
+            const int i = (at + down[x]) >> 16; const uint16_t *two[2];
+            if (s == 0) end = n; else for (end = x + 3; end < n && (at + down[end]) >> 16 == i; end += 3) { }
+            for (int k = 0; k < 2; k++) {
+                const int row = i + k < 0 ? 0 : i + k > sh - 1 ? sh - 1 : i + k; uint16_t *o = rows + (size_t)(row % nrows) * n;
+                two[k] = o;
+                if (have[row % nrows] == row) continue;
+                have[row % nrows] = row;
+                const uint8_t *in = src + (size_t)row * sw * 3;
+                const int64_t from = llround((mx + left / c - (row - my) * s / c) * 65536) + 128, step = llround(kx / c * 65536);
+                for (int q = 0; q < n / 3; q++, o += 3) {
+                    int64_t f = from + q * step; f = f < 0 ? 0 : f > (int64_t)(sw - 1) << 16 ? (int64_t)(sw - 1) << 16 : f;
+                    int a = f >> 16, b = a + 1 < sw ? a + 1 : a; const int u = f >> 8 & 255;
+                    if (flip) { a = sw - 1 - a; b = sw - 1 - b; }
+                    const uint8_t *p0 = in + a * 3, *p1 = in + b * 3;
+                    o[0] = p0[0] * (256 - u) + p1[0] * u; o[1] = p0[1] * (256 - u) + p1[1] * u; o[2] = p0[2] * (256 - u) + p1[2] * u;
+                }
+            }
+            const uint16_t *restrict r0 = two[0], *restrict r1 = two[1];
+            for (int q = x; q < end; q++) {
+                const uint32_t v = (at + down[q]) >> 8 & 255; d[q] = (r0[q] * (256 - v) + r1[q] * v) >> 16;
+            }
         }
     }
-    free(m);
+    free(rows); free(have); free(down);
     return true;
 }
 
@@ -232,32 +276,49 @@ static uint8_t *convert(const uint8_t *jpg, size_t len, int fmt, int w, int h, s
     if (!dec || !enc || tjDecompressHeader3(dec, jpg, len, &sw, &sh, &sub, &cs) < 0) return NULL;
     if (sw < 2 || sh < 2 || sw > 4096 || sh > 4096) return NULL;
 
-    if (!reencode && fmt == FMT_MJPEG && sw == w && sh == h && !v.rot && !v.mirror) {
+    const bool crop = v.crop.w > 0 && (v.crop.w < .999 || v.crop.h < .999 || v.roll);
+    if (!reencode && fmt == FMT_MJPEG && sw == w && sh == h && !v.rot && !v.mirror && !crop) {
         uint8_t *o = malloc(len); if (!o) return NULL;
         memcpy(o, jpg, len); *outlen = len; return o;
     }
     bool side = v.rot % 180; int fw, fh;
-    fit_size(side ? sh : sw, side ? sw : sh, w, h, v.fill, &fw, &fh);
+    struct box part = crop ? v.crop : (struct box){ 0, 0, 1, 1 };
+    const double pw = part.w * (side ? sh : sw), ph = part.h * (side ? sw : sh);
+    if (crop && fabs(pw * h / (ph * w) - 1) < .01) { fw = w; fh = h; }       /* it has the right shape already */
+    else fit_size(lround(pw), lround(ph), w, h, v.fill, &fw, &fh);
+    if (v.mirror) { part.x = 1 - part.x - part.w; v.roll = -v.roll; }
 
-    /* Let the JPEG decoder do most of the shrinking: smallest size that still covers fw x fh. */
+    /* Let the JPEG decoder do most of the shrinking: smallest size whose part still covers fw x fh. */
     int nf, dw = sw, dh = sh; tjscalingfactor *sf = tjGetScalingFactors(&nf);
     for (int i = 0; sf && i < nf; i++) {
         int cw = TJSCALED(sw, sf[i]), ch = TJSCALED(sh, sf[i]);
-        if (cw < dw && (side ? ch : cw) >= fw && (side ? cw : ch) >= fh) { dw = cw; dh = ch; }
+        if (cw < dw && (side ? ch : cw) * part.w >= fw && (side ? cw : ch) * part.h >= fh) { dw = cw; dh = ch; }
     }
     uint8_t *pic = malloc((size_t)dw * dh * 3), *tmp, *out = NULL;
     if (!pic) return NULL;
-    if (tjDecompress2(dec, jpg, len, pic, dw, 0, dh, TJPF_RGB, TJFLAG_FASTDCT) < 0
+    /* Upside down costs nothing: the decoder starts at the bottom, and place() reads from the right. */
+    const bool turned = v.rot == 180, scale = crop || (side ? dh : dw) != w || (side ? dw : dh) != h;
+    const bool flip = scale && !side && turned != v.mirror;
+    if (tjDecompress2(dec, jpg, len, pic, dw, 0, dh, TJPF_RGB, TJFLAG_FASTDCT | (turned ? TJFLAG_BOTTOMUP : 0)) < 0
         && tjGetErrorCode(dec) != TJERR_WARNING) goto done;
-    if (v.rot || v.mirror) {
+    struct box r = { part.x * (side ? dh : dw), part.y * (side ? dw : dh), part.w * (side ? dh : dw), part.h * (side ? dw : dh) };
+    if (side) {                                        /* turn only the part that is shown */
+        const double t = fabs(sin(v.roll)), ex = r.w / 2 + t * r.h / 2 + 2, ey = r.h / 2 + t * r.w / 2 + 2;
+        const double mx = r.x + r.w / 2, my = r.y + r.h / 2;
+        const int x0 = fmax(0, mx - ex), y0 = fmax(0, my - ey), x1 = fmin(dh, ceil(mx + ex)), y1 = fmin(dw, ceil(my + ey));
+        const int tw = x1 - x0, th = y1 - y0, across = v.mirror ? dh - x1 : x0;             /* before mirroring */
+        if (tw < 1 || th < 1 || !(tmp = malloc((size_t)tw * th * 3))) goto done;
+        const int sx = v.rot == 90 ? y0 : dw - y1, sy = v.rot == 90 ? dh - across - tw : across;
+        orient_part(pic + ((size_t)sy * dw + sx) * 3, dw, th, tw, tmp, v.rot, v.mirror);
+        free(pic); pic = tmp; dw = tw; dh = th; r.x -= x0; r.y -= y0;
+    } else if (!scale && turned != v.mirror) {
         if (!(tmp = malloc((size_t)dw * dh * 3))) goto done;
-        orient(pic, dw, dh, tmp, v.rot, v.mirror);
+        orient(pic, dw, dh, tmp, 0, true);
         free(pic); pic = tmp;
-        if (side) { int s = dw; dw = dh; dh = s; }
     }
-    if (dw != w || dh != h) {
+    if (scale) {
         if (!(tmp = malloc((size_t)w * h * 3))) goto done;
-        if (!place(pic, dw, dh, tmp, w, h, fw, fh)) { free(tmp); goto done; }
+        if (!place(pic, dw, dh, flip, r, v.roll, tmp, w, h, fw, fh)) { free(tmp); goto done; }
         free(pic); pic = tmp;
     }
     if (fmt == FMT_YUYV) {
@@ -322,7 +383,8 @@ static bool current_job(struct job *j)
 {
     pthread_mutex_lock(&mtx);
     bool any = want.streaming || previewing;
-    const int c = g_set.only == ANY_SIZE ? want.size : g_set.only;
+    /* Both show an enlarged part, so they need all the detail the phone can give. */
+    const int c = g_set.view.center || g_set.view.steady ? LARGEST : g_set.only == ANY_SIZE ? want.size % NWIDE : g_set.only;    /* the phone always sends wide ones */
     *j = (struct job){ want.gen, want.streaming, want.streaming ? want.fmt : FMT_MJPEG,
                        sizes[want.size].w, sizes[want.size].h, sizes[c].w, sizes[c].h, want.fps };
     pthread_mutex_unlock(&mtx);
@@ -351,13 +413,163 @@ static void *preview_thread(void *arg)
         pthread_mutex_lock(&mtx);
         while (!raw.jpg) pthread_cond_wait(&raw_cond, &mtx);
         __typeof__(raw) r = raw; raw.jpg = NULL;
-        int w = previewing < r.w ? previewing : r.w;
+        int w = previewing;                            /* measured for a wide picture; an upright one is as high */
+        if (r.h > r.w) w = w * 9 / 16 * r.w / r.h & ~1;
+        if (w > r.w) w = r.w;
         pthread_mutex_unlock(&mtx);
         size_t ol; uint8_t *o;
         if (w && (o = convert(r.jpg, r.len, FMT_MJPEG, w, (w * r.h / r.w) & ~1, r.view, true, &ol))) publish_preview(o, ol);
         free(r.jpg);
     }
     return NULL;
+}
+
+/* ---------- center stage and stabilization: which part of the picture to show ----------
+ * A thread looks for faces a few times a second. Shaking is measured in every picture before it is shown. */
+#define LOOK_MS 150
+#define HOLD_MS 2000             /* somebody who looks away isn't gone yet */
+#define MAX_FACES 8
+static struct { uint8_t *jpg; size_t len; int rot; } look;                           /* newest, guarded by mtx */
+static struct { struct box f[MAX_FACES]; int n, rot; int64_t when; } seen;           /* guarded by mtx */
+static pthread_cond_t look_cond = PTHREAD_COND_INITIALIZER;
+
+/* A JPEG from the phone, about 400 pixels across: enough to find things in, and quick. */
+static uint8_t *small_picture(tjhandle *dec, const uint8_t *jpg, size_t len, int format, bool damaged_too, int *w, int *h)
+{
+    int sw, sh, sub, cs, nf;
+    if (!*dec) *dec = tjInitDecompress();
+    if (!*dec || tjDecompressHeader3(*dec, jpg, len, &sw, &sh, &sub, &cs) < 0 || sw < 2 || sh < 2 || sw > 4096 || sh > 4096) return NULL;
+    *w = sw; *h = sh; tjscalingfactor *sf = tjGetScalingFactors(&nf);
+    for (int i = 0; sf && i < nf; i++) {
+        int cw = TJSCALED(sw, sf[i]), ch = TJSCALED(sh, sf[i]);
+        if (cw < *w && (cw > ch ? cw : ch) >= 400) { *w = cw; *h = ch; }
+    }
+    uint8_t *p = malloc((size_t)*w * *h * tjPixelSize[format]);
+    if (p && tjDecompress2(*dec, jpg, len, p, *w, 0, *h, format, TJFLAG_FASTDCT) < 0
+        && !(damaged_too && tjGetErrorCode(*dec) == TJERR_WARNING)) { free(p); return NULL; }
+    return p;
+}
+
+/* Faces in a small BGR picture once turned by rot, as fractions of the turned picture. */
+static int faces_turned(uint8_t *pic, int w, int h, int rot, struct box *out, int max, double *sure)
+{
+    *sure = 0;
+    if (!rot) return find_faces(pic, w, h, out, max, sure);
+    uint8_t *up = malloc((size_t)w * h * 3); if (!up) return 0;
+    orient(pic, w, h, up, rot, false);
+    const int n = rot % 180 ? find_faces(up, h, w, out, max, sure) : find_faces(up, w, h, out, max, sure);
+    free(up);
+    return n;
+}
+
+#define CHECK_TURN_MS 500        /* while it may be wrong: no good face this way up, or a change is being considered */
+#define RECHECK_TURN_MS 5000     /* while all is well */
+#define UPRIGHT .85
+static void *face_thread(void *arg)
+{
+    (void)arg; tjhandle dec = NULL; struct turning turning = {0}; int64_t checked = 0;
+    wait_for_sandbox();
+    for (;;) {
+        pthread_mutex_lock(&mtx);
+        while (!look.jpg) pthread_cond_wait(&look_cond, &mtx);
+        __typeof__(look) l = look; look.jpg = NULL;
+        const bool automatic = g_set.auto_rot;
+        pthread_mutex_unlock(&mtx);
+        int w, h; uint8_t *pic = small_picture(&dec, l.jpg, l.len, TJPF_BGR, true, &w, &h);
+        free(l.jpg);
+        if (!pic) continue;
+        struct box f[MAX_FACES]; double sure[4]; const int now = l.rot / 90, n = faces_turned(pic, w, h, l.rot, f, MAX_FACES, &sure[now]);
+        int turn = l.rot; const int64_t since = now_ms() - checked;
+        if (!automatic) { turning = (struct turning){0}; checked = 0; }
+        else if (since >= RECHECK_TURN_MS || (since >= CHECK_TURN_MS && (turning.times || sure[now] < UPRIGHT))) {
+            struct box other[MAX_FACES];
+            for (int i = 0; i < 4; i++) if (i != now) faces_turned(pic, w, h, i * 90, other, MAX_FACES, &sure[i]);
+            turn = better_turn(&turning, sure, l.rot); checked = now_ms();
+        }
+        free(pic);
+        pthread_mutex_lock(&mtx);
+        if (n) { memcpy(seen.f, f, sizeof f); seen.n = n; seen.rot = l.rot; seen.when = now_ms(); }     /* else the last ones count until HOLD_MS */
+        const bool turned = turn != l.rot && g_set.auto_rot && g_set.view.rot == l.rot;     /* unless changed by hand meanwhile */
+        if (turned) g_set.view.rot = turn;
+        pthread_mutex_unlock(&mtx);
+        if (turned) { logmsg("a face is upright with the picture turned by %d degrees: turned it", turn); wake_control(); }
+    }
+    return NULL;
+}
+
+/* Hand a picture to the thread above, if it is time. */
+static void offer_look(int64_t *looked, const uint8_t *jpg, size_t len, int rot, int every_ms)
+{
+    const int64_t now = now_ms(); uint8_t *c = now - *looked >= every_ms ? malloc(len) : NULL;
+    if (!c) return;
+    memcpy(c, jpg, len); *looked = now;
+    pthread_mutex_lock(&mtx);
+    free(look.jpg); look.jpg = c; look.len = len; look.rot = rot; pthread_cond_signal(&look_cond);
+    pthread_mutex_unlock(&mtx);
+}
+
+struct stage {
+    struct framing f; int rot; int64_t moved;
+    uint8_t *grey; int w, h; struct motion shift;      /* the last picture, small, as the phone sent it */
+};
+static void end_stage(struct stage *s) { free(s->grey); *s = (struct stage){0}; }
+
+/* A place in the phone's picture, once turned by rot. */
+static void turn(int rot, double *x, double *y)
+{
+    const double a = *x, b = *y;
+    if (rot == 90) { *x = 1 - b; *y = a; } else if (rot == 180) { *x = 1 - a; *y = 1 - b; } else if (rot == 270) { *x = b; *y = 1 - a; }
+}
+
+/* Is this part of somebody we see? A body is taken to be three faces wide, and to reach the bottom. */
+struct people { const struct box *f; int n, rot; };
+static bool somebody_at(void *arg, double x, double y)
+{
+    const struct people *p = arg; turn(p->rot, &x, &y);
+    for (int i = 0; i < p->n; i++) {
+        const struct box *f = &p->f[i];
+        if (x > f->x - f->w && x < f->x + 2 * f->w && y > f->y - f->h / 2) return true;
+    }
+    return false;
+}
+
+static void measure_shake(struct stage *s, const uint8_t *jpg, size_t len, struct people who, struct box part, double dt)
+{
+    static tjhandle dec; struct motion m = {0}; int w, h;
+    uint8_t *g = small_picture(&dec, jpg, len, TJPF_GRAY, false, &w, &h);     /* a damaged one is skipped */
+    if (!g) return;
+    if (s->grey && s->w == w && s->h == h) picture_moved(s->grey, g, w, h, somebody_at, &who, &m);
+    free(s->grey); s->grey = g; s->w = w; s->h = h;
+    double x = m.x / w, y = m.y / h, ox = 0, oy = 0;   /* a direction turns like two places do */
+    turn(who.rot, &x, &y); turn(who.rot, &ox, &oy);
+    const double aspect = who.rot % 180 ? (double)h / w : (double)w / h;
+    const double cx = part.x + part.w / 2 + s->shift.x - .5, cy = part.y + part.h / 2 + s->shift.y - .5;
+    m.x = x - ox - m.roll * cy / aspect; m.y = y - oy + m.roll * cx * aspect;        /* where the view is, roll moves it too */
+    steady_shift(&s->shift, m, dt);
+}
+
+/* The part of this picture (pw x ph as the phone sends it) to show in an out_w x out_h frame. */
+static struct view choose_part(struct stage *s, const uint8_t *jpg, size_t len, int pw, int ph, struct view view,
+                              int out_w, int out_h, int64_t us)
+{
+    const int rot = view.rot;
+    if (s->rot != rot) { end_stage(s); s->rot = rot; }
+    const double src = rot % 180 ? (double)ph / pw : (double)pw / ph;
+    const double out = view.center || view.fill ? (double)out_w / out_h : src;       /* else black bars may be wanted */
+    pthread_mutex_lock(&mtx);
+    __typeof__(seen) now = seen;
+    pthread_mutex_unlock(&mtx);
+    const bool known = now.n && now.rot == rot && us / 1000 - now.when < HOLD_MS;
+    const double dt = s->moved ? (us - s->moved) / 1e6 : 0;
+    s->moved = us;
+    struct box part = frame_faces(now.f, view.center && known ? now.n : 0, src, out);
+    if (view.center) part = follow(&s->f, part, src, out, dt); else s->f.started = false;
+    if (view.steady) {
+        measure_shake(s, jpg, len, (struct people){ now.f, known ? now.n : 0, rot }, part, dt);
+        part = steady_view(part, &s->shift, src);
+    } else { free(s->grey); s->grey = NULL; s->shift = (struct motion){0}; }
+    view.crop = part; view.roll = s->shift.roll;
+    return view;
 }
 
 /* Thin the phone's frames out evenly to fps. rate is what the phone sends (0 = not known yet);
@@ -408,7 +620,7 @@ static long stream_phone(int fd, bool v5, struct job *j, int rw, int rh, const c
     if (send(fd, req, n, MSG_NOSIGNAL) != n || (!v5 && !recv_all(fd, hdr, sizeof hdr))) return 0;
     uint8_t *jpg = NULL; size_t cap = 0;
     int64_t t0 = now_ms(), due_app = 0, due_pv = 0; int count = 0, rate = 0;
-    int64_t unwanted = 0;
+    int64_t unwanted = 0, looked = 0; struct stage stage = {0};
     for (;;) {
         struct job k;
         if (current_job(&k)) {
@@ -429,9 +641,15 @@ static long stream_phone(int fd, bool v5, struct job *j, int rw, int rh, const c
                            v5 ? "" : " (older DroidCam, at most 30 fps)");
         }
         if (unwanted) continue;
-        const struct settings s = get_settings();
+        struct settings s = get_settings();
         if (s.port != from->port || (unchecked && strcmp(s.host, from->host))) break;    /* connect to the new one */
         const int limit = s.fps && s.fps < j->fps ? s.fps : j->fps;       /* a lower choice applies at once */
+        if (s.view.center || s.view.steady || s.auto_rot)
+            offer_look(&looked, jpg, len, s.view.rot, s.view.center || s.view.steady ? LOOK_MS : CHECK_TURN_MS);
+        if ((s.view.center || s.view.steady) && pw) {
+            struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+            s.view = choose_part(&stage, jpg, len, pw, ph, s.view, j->w, j->h, t.tv_sec * 1000000LL + t.tv_nsec / 1000);
+        } else end_stage(&stage);
         size_t ol; uint8_t *o;
         const int smooth = s.fps && (s.fps < PREVIEW_FPS || !j->app) ? s.fps : PREVIEW_FPS;
         if (want_preview() && take(&due_pv, rate, smooth)) offer_preview(jpg, len, j, s.view);
@@ -442,7 +660,7 @@ static long stream_phone(int fd, bool v5, struct job *j, int rw, int rh, const c
         int64_t dt = now_ms() - t0;
         if (dt >= 1000) { rate = (count * 1000 + dt / 2) / dt; set_status("streaming", via, pw, ph, rate); t0 += dt; count = 0; }
     }
-    free(jpg);
+    free(jpg); end_stage(&stage);
     return frames;
 }
 
@@ -504,9 +722,9 @@ static void *phone_thread(void *arg)
                     continue;
                 }
                 if (n == 0 && proto) { proto = refused = 0; continue; }         /* another DroidCam than before? */
-                if (n == 0) {     /* it really won't send this size: try 640x480 and scale, then this one again */
+                if (n == 0) {     /* it really won't send this size: try smaller ones and scale, then this one again */
                     logmsg("phone answered on %s but sent no video at %dx%d", via, rw, rh);
-                    if (rw == 640) { rw = j.cw; rh = j.ch; } else { rw = 640; rh = 480; }
+                    if (rw == 640) { rw = j.cw; rh = j.ch; } else if (rw == 1920 && j.w * j.h == 1280 * 720) { rw = 1280; rh = 720; } else { rw = 640; rh = 480; }
                     set_status("no-video", via, 0, 0, 0);
                 } else { logmsg("phone stream ended after %ld frames", n); set_status("connecting", "", 0, 0, 0); }
                 refused = 0;
@@ -571,19 +789,20 @@ void phone_run(int jobs, int frames, int ls, const char *conf, int port)
     signal(SIGINT, SIG_IGN);                           /* the USB side decides when to stop */
     if ((ctl_evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) die("eventfd");
     pthread_t t; pthread_mutex_lock(&start_gate); sem_init(&started, 0, 0);
-    if (pthread_create(&t, NULL, phone_thread, NULL) || pthread_create(&t, NULL, preview_thread, NULL)) die("pthread_create");
-    for (int i = 0; i < 2; i++) while (sem_wait(&started) < 0) { }
+    if (pthread_create(&t, NULL, phone_thread, NULL) || pthread_create(&t, NULL, preview_thread, NULL)
+        || pthread_create(&t, NULL, face_thread, NULL)) die("pthread_create");
+    for (int i = 0; i < 3; i++) while (sem_wait(&started) < 0) { }
     sandbox_phone();                                   /* covers all threads */
     pthread_mutex_unlock(&start_gate);
 
     int n = 0, pv[NCLIENT] = {0};                      /* pv: preview widths */
-    struct mode_msg sent = { -2, 0 };                  /* -2: nothing sent yet */
+    struct mode_msg sent = { NSIZES, 0, 0 };            /* NSIZES: nothing sent yet */
     uint32_t pic_id = 0;
     struct pollfd pf[FIXED + NCLIENT] = { { ctl_evfd, POLLIN, 0 }, { ls, POLLIN, 0 }, { jobs, POLLIN, 0 } };
     for (;;) {
         load_settings();
         const struct settings now = get_settings();
-        const struct mode_msg mode = { now.only, now.fps };
+        const struct mode_msg mode = mode_for(&now);
         if (memcmp(&mode, &sent, sizeof mode) && send(jobs, &mode, sizeof mode, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof mode) sent = mode;
         pf[1].events = n < NCLIENT ? POLLIN : 0;
         if (poll(pf, FIXED + n, n || want.streaming ? 200 : 1000) < 0 && errno != EINTR) die("poll");
@@ -615,9 +834,9 @@ void phone_run(int jobs, int frames, int ls, const char *conf, int port)
         char txt[256]; int tl; uint8_t *pic; size_t pl;
         pthread_mutex_lock(&mtx);
         if (any != previewing) { previewing = any; pthread_cond_signal(&cond); }
-        tl = snprintf(txt, sizeof txt, "Sphone=%s\nvia=%s\nphone_size=%dx%d\nfps=%d\nin_use=%d\napp_size=%dx%d\napp_fps=%d\n",
+        tl = snprintf(txt, sizeof txt, "Sphone=%s\nvia=%s\nphone_size=%dx%d\nfps=%d\nin_use=%d\napp_size=%dx%d\napp_fps=%d\nrotate=%d\n",
                       status.phone, status.via, status.w, status.h, status.fps, want.streaming,
-                      sizes[want.size].w, sizes[want.size].h, want.fps);
+                      sizes[want.size].w, sizes[want.size].h, want.fps, g_set.view.rot);
         pic = pv_slot; pl = pv_len; pv_slot = NULL;
         pthread_mutex_unlock(&mtx);
 

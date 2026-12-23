@@ -20,11 +20,16 @@ struct ids lookup_user(const char *name)
     return (struct ids){ p->pw_uid, p->pw_gid };
 }
 
+void lock_down(void)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) die("prctl");
+}
+
 void drop_to(struct ids id)
 {
     if (setgroups(0, NULL) || setresgid(id.gid, id.gid, id.gid) || setresuid(id.uid, id.uid, id.uid)) die("drop privileges");
     if (setuid(0) == 0) { logmsg("privileges were not dropped"); exit(1); }
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) die("prctl");
+    lock_down();
 }
 
 /* Everything not listed fails with ENOSYS. That refuses it just as firmly as killing the process,

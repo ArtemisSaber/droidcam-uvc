@@ -4,6 +4,37 @@ Makes a phone running DroidCam appear as a normal USB webcam (`/dev/videoN`) wit
 It emulates a UVC camera over the kernel's USB/IP virtual host controller, so only in-tree, signed
 modules are used (`vhci_hcd`, `uvcvideo`). Works with Secure Boot and `lockdown=integrity`.
 
+There are two ways to run it:
+
+| | AppImage | System service |
+|---|---|---|
+| Installs anything | no | yes, with sudo |
+| Kind of camera | PipeWire, or a USB webcam after a password prompt | USB webcam, `/dev/videoN` |
+| Seen by | apps that support PipeWire cameras, or every app | every app |
+| Available | while its window is open | always |
+
+Only root can create a `/dev/videoN`. For that, click **Show in all apps** in the AppImage. It
+asks for your password then and each time it starts, until you turn it off. Nothing is installed.
+
+## AppImage
+
+    make appimage                    # or: APPIMAGETOOL=/path/to/appimagetool-x86_64.AppImage make appimage
+    ./Phone_Webcam-x86_64.AppImage
+
+The camera is called "Phone Webcam". Keep the window open (minimised is fine) while using it. Settings are in
+`~/.config/droidcam-uvc.conf`. Without "Show in
+all apps", some apps need a switch turned on first:
+
+- Firefox: `media.webrtc.camera.allow-pipewire` in `about:config`
+- Chrome, Chromium: `chrome://flags/#enable-webrtc-pipewire-camera`
+- OBS: add the source "Video Capture Device (PipeWire)"
+
+It needs PipeWire on the system, and for a USB cable `usbmuxd`, which most desktops include. It also needs a
+glibc about as new as the PC it was built on. If the system service is installed as well, don't use both
+cameras at once: DroidCam accepts only one connection.
+
+## System service
+
     make && sudo ./install.sh        # install, start now and at boot
     sudo ./install.sh uninstall      # remove everything
     journalctl -u droidcam-uvc -f    # what it is doing
@@ -31,6 +62,11 @@ So the service is two processes with separate users and seccomp allow-lists (`co
   never parses network data, opens files or creates sockets.
 - **Phone side** (`droidcam-uvc-net`) talks to the phone and decodes JPEGs. It never has a descriptor
   for the port and can't signal or trace the USB side.
+
+The AppImage uses the same two processes and seccomp filters, but both run as your user, so it is less
+isolated than the service. "Show in all apps" runs a few lines of shell as root (`lend_port` in
+`droidcam-uvc.c`) through `systemd-run`, or `pkexec` without systemd. They load `vhci_hcd` and make the port
+yours for the moment it takes to open it. No file from the AppImage runs as root.
 
 Over Wi-Fi every picture is decoded and encoded again, so a malformed JPEG isn't handed to other apps.
 

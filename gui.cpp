@@ -4,19 +4,27 @@
 // the user; the service applies changes live. Preview and status come from the
 // service's control socket, so the window never opens /dev/video itself and
 // can be used while another application has the camera.
+//
+// With --standalone (what the AppImage uses) there is no service: the window
+// runs the camera itself, as the user, for as long as it is open: droidcam-pipewire, or
+// "droidcam-uvc -u" for a webcam every app can see, which asks for the password.
+#include <QtDBus>
 #include <QtNetwork>
 #include <QtWidgets>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+static bool standalone = false;
 static QString confPath() { return qEnvironmentVariable("DROIDCAM_UVC_CONF", "/etc/droidcam-uvc.conf"); }
 static QString sockPath() { return qEnvironmentVariable("DROIDCAM_UVC_SOCK", "/run/droidcam-uvc/control.sock"); }
 
 // ---------- config file: comments and unknown lines are kept ----------
 struct Config {
-    QString ip, resolution = "auto", fps = "auto"; int rotate = 0, port = 4747; bool mirror = false, fill = false;
+    QString ip, resolution = "auto", fps = "auto"; int rotate = 0, port = 4747; bool mirror = false, fill = false, allApps = false;
 
     static bool yes(const QString &v) { const auto l = v.toLower(); return l == "yes" || l == "true" || l == "1"; }
     bool load()
@@ -31,6 +39,7 @@ struct Config {
             else if (k == "ROTATE") rotate = v.toInt() % 90 ? 0 : ((v.toInt() % 360) + 360) % 360;
             else if (k == "MIRROR") mirror = yes(v);
             else if (k == "FILL") fill = yes(v);
+            else if (k == "ALL_APPS") allApps = yes(v);
             else if (k == "RESOLUTION") resolution = v;
             else if (k == "FPS") fps = v;
             else if (k == "PORT" && v.toInt() >= 1024 && v.toInt() <= 65535) port = v.toInt();
@@ -43,9 +52,10 @@ struct Config {
         if (!f.open(QIODevice::ReadWrite | QIODevice::ExistingOnly)) { *error = f.errorString(); return false; }
         QStringList lines = QString::fromUtf8(f.readAll()).split('\n');
         while (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
-        const QList<QPair<QString, QString>> values = { { "PHONE_IP", ip }, { "ROTATE", QString::number(rotate) },
+        QList<QPair<QString, QString>> values = { { "PHONE_IP", ip }, { "ROTATE", QString::number(rotate) },
             { "MIRROR", mirror ? "yes" : "no" }, { "FILL", fill ? "yes" : "no" },
             { "RESOLUTION", resolution }, { "FPS", fps }, { "PORT", QString::number(port) } };
+        if (standalone) values << qMakePair(QString("ALL_APPS"), QString(allApps ? "yes" : "no"));
         for (const auto &[k, v] : values) {
             bool found = false;
             for (QString &l : lines)
@@ -98,7 +108,7 @@ protected:
 class Window : public QWidget {
 public:
     Config cfg; Preview *preview; QLabel *status; QLineEdit *address;
-    QToolButton *left, *right, *mirror, *fill; QComboBox *res, *rate; QSpinBox *port; QPushButton *find, *start;
+    QToolButton *left, *right, *mirror, *fill; QComboBox *res, *rate; QSpinBox *port; QPushButton *find, *start, *all;
 
     Window()
     {
@@ -141,11 +151,13 @@ public:
         auto *r0 = new QHBoxLayout; r0->addWidget(res, 1); r0->addWidget(fl); r0->addWidget(rate);
         auto *r1 = new QHBoxLayout; r1->addWidget(address, 1); r1->addWidget(pl); r1->addWidget(port); r1->addWidget(find);
         net->addWidget(rl, 0, 0); net->addLayout(r0, 0, 1); net->addWidget(lbl, 1, 0); net->addLayout(r1, 1, 1);
+        all = new QPushButton(QIcon::fromTheme("camera-web"), {}); all->setVisible(standalone);
+        net->addWidget(all, 2, 1, Qt::AlignLeft);
         auto *st = new QHBoxLayout; st->addWidget(status, 1); st->addWidget(start);
         auto *v = new QVBoxLayout(this);
         v->addWidget(preview, 1); v->addLayout(tools); v->addLayout(net); v->addLayout(st);
 
-        if (!cfg.load()) say("Settings file is missing", "Run the installer again: sudo ./install.sh");
+        if (!cfg.load()) say("Settings file is missing", standalone ? "Could not create " + confPath() : "Run the installer again: sudo ./install.sh");
         showConfig();
 
         // After mirroring, a visual right turn is a left turn of the original picture.
@@ -153,6 +165,7 @@ public:
         connect(right, &QToolButton::clicked, this, [this] { turn(90); });
         connect(mirror, &QToolButton::toggled, this, [this](bool on) { cfg.mirror = on; save(); });
         connect(fill, &QToolButton::toggled, this, [this](bool on) { cfg.fill = on; save(); });
+        connect(all, &QPushButton::clicked, this, [this] { if (cfg.allApps) setAllApps(false); else askAllApps(); });
         connect(res, &QComboBox::activated, this, [this] { setResolution(res->currentData().toString()); });
         connect(rate, &QComboBox::activated, this, [this] { const QString f = rate->currentData().toString(); if (f != cfg.fps) { cfg.fps = f; save(); } });
         connect(port, &QSpinBox::valueChanged, this, [this](int p) { if (p != cfg.port) { cfg.port = p; save(); } });
@@ -169,10 +182,17 @@ public:
         connect(&settle, &QTimer::timeout, this, [this] { updatePreviewWish(); });
         preview->resized = [this] { settle.start(); };
         connect(&retry, &QTimer::timeout, this, [this] { if (fd < 0) connectService(); });
-        retry.start(1000);
+        if (standalone) watchSleep();
+        retry.start(standalone ? 250 : 1000);
         connectService();
     }
-    ~Window() override { dropService(); }
+    ~Window() override
+    {
+        dropService();
+        if (!camera) return;
+        camera->disconnect(this); camera->terminate();
+        if (!camera->waitForFinished(2000)) { camera->kill(); camera->waitForFinished(500); }
+    }
 
 protected:
     // The phone's camera only runs for us while the window can actually be seen.
@@ -192,6 +212,9 @@ private:
     void showConfig()
     {
         const QSignalBlocker a(mirror), b(fill), c(port);
+        all->setText(cfg.allApps ? "Turn off for all apps" : "Show in all apps");
+        all->setToolTip(cfg.allApps ? "Go back to a camera that needs no password.\nOnly apps that support PipeWire cameras can see that one."
+            : "Make the phone a normal webcam (/dev/video) that every app can see.\nAsks for your password each time Phone Webcam starts.");
         mirror->setChecked(cfg.mirror); fill->setChecked(cfg.fill); address->setText(cfg.ip);
         res->setCurrentIndex(qMax(0, res->findData(cfg.resolution)));
         rate->setCurrentIndex(qMax(0, rate->findData(cfg.fps))); port->setValue(cfg.port);
@@ -201,7 +224,7 @@ private:
         QString err;
         if (cfg.save(&err)) return;
         QMessageBox::warning(this, "Settings not saved", "Could not write " + confPath() + ": " + err
-                             + "\n\nRun the installer again to fix the permissions.");
+                             + (standalone ? "" : "\n\nRun the installer again to fix the permissions."));
         cfg.load(); showConfig();
     }
     void turn(int by) { cfg.rotate = (cfg.rotate + (cfg.mirror ? -by : by) + 360) % 360; save(); }
@@ -219,6 +242,105 @@ private:
         cfg.ip = ip; address->setText(ip); save();
     }
 
+    // ---------- standalone: run the camera ourselves ----------
+    QProcess *camera = nullptr; QString cameraError; QElapsedTimer cameraStopped; bool restarting = false, asWebcam = false;
+    // The AppImage's libraries for this window must not reach PipeWire, which loads plugins from the system.
+    static QProcessEnvironment cameraEnv()
+    {
+        auto env = QProcessEnvironment::systemEnvironment();
+        if (qEnvironmentVariableIsSet("APPDIR")) env.insert("LD_LIBRARY_PATH", QCoreApplication::applicationDirPath() + "/../lib/camera");
+        return env;
+    }
+    void runCamera()
+    {
+        if (camera && camera->state() != QProcess::NotRunning) return;
+        if (cameraError.isEmpty()) say("Starting the camera" + QString(QChar(0x2026)), "");
+        else say("The camera could not be started", cameraError);
+        if (cameraStopped.isValid() && cameraStopped.elapsed() < 2000) return;       // don't restart in a tight loop
+        if (!camera) {
+            camera = new QProcess(this);
+            camera->setProcessEnvironment(cameraEnv());
+            camera->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGTERM); });      // never outlives the window
+            connect(camera, &QProcess::readyReadStandardError, this, [this] {
+                const QByteArray out = camera->readAllStandardError();
+                fwrite(out.constData(), 1, out.size(), stderr);
+                const QString last = QString::fromUtf8(out.trimmed().split('\n').last());
+                if (!last.isEmpty()) cameraError = last;
+                if (out.contains("unplugged for sleep")) sleepLock = {};                 // the PC may sleep now
+            });
+            connect(camera, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+                if (e == QProcess::FailedToStart) { cameraError = camera->errorString(); cameraStopped.start(); }
+            });
+            connect(camera, &QProcess::finished, this, [this] {
+                sleepLock = {};
+                if (restarting) { restarting = false; cameraStopped.invalidate(); cameraError.clear(); return; }
+                cameraStopped.start();
+                if (!asWebcam) return;
+                // Never ask for the password again unasked: go back to the camera that needs none.
+                cfg.allApps = false; save(); showConfig();
+                auto *m = new QMessageBox(QMessageBox::Warning, "Not shown in all apps", cameraError
+                    + "\n\nThe camera is still available to apps that support PipeWire cameras.", QMessageBox::Ok, this);
+                m->setAttribute(Qt::WA_DeleteOnClose); m->open();
+                cameraStopped.invalidate(); cameraError.clear();
+            });
+        }
+        asWebcam = cfg.allApps;
+        const QString bin = QCoreApplication::applicationDirPath();
+        camera->setProgram(bin + (asWebcam ? "/droidcam-uvc" : "/droidcam-pipewire"));
+        camera->setArguments({ "-c", confPath(), asWebcam ? "-u" : "-s", QFileInfo(sockPath()).path() });
+        if (asWebcam) holdSleep();
+        camera->start(QIODevice::ReadOnly);
+    }
+    void setAllApps(bool on) { cfg.allApps = on; save(); showConfig(); restartCamera(); }
+    // The system's password prompt can't have a message of its own, so say here what it is for.
+    void askAllApps()
+    {
+        auto *m = new QMessageBox(QMessageBox::Information, "Show in all apps", "Your system will now ask for your password", QMessageBox::Cancel, this);
+        m->setInformativeText("To work in every app, your phone has to look like a USB webcam plugged into this PC. "
+            "Linux allows only an administrator (root) to do that.\n\n"
+            "Root access is used only to open a virtual USB port. The camera itself runs without it, nothing is installed, "
+            "and Phone Webcam never sees your password.\n\n"
+            "The prompt will mention \"Phone-Webcam.service\". It returns each time you start Phone Webcam, until you turn this off.");
+        m->setDefaultButton(m->addButton("Continue", QMessageBox::AcceptRole));
+        m->setAttribute(Qt::WA_DeleteOnClose);
+        connect(m, &QMessageBox::finished, this, [this, m] {
+            if (m->buttonRole(m->clickedButton()) == QMessageBox::AcceptRole) setAllApps(true);
+        });
+        m->open();
+    }
+    void restartCamera()
+    {
+        if (!standalone || !camera || camera->state() == QProcess::NotRunning) return;
+        restarting = true; camera->terminate();          // the retry timer starts the other one
+    }
+
+    // The kernel refuses to sleep while a USB/IP device is attached, so the webcam is unplugged first.
+    // It keeps the port open meanwhile, so waking up doesn't ask for the password.
+    QDBusUnixFileDescriptor sleepLock; QTimer sleepSignal;
+    static QDBusInterface &logind()
+    {
+        static QDBusInterface i("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", QDBusConnection::systemBus());
+        return i;
+    }
+    void holdSleep()
+    {
+        const QDBusReply<QDBusUnixFileDescriptor> r = logind().call("Inhibit", "sleep", "Phone Webcam", "Unplugging the virtual webcam", "delay");
+        if (r.isValid()) sleepLock = r.value();
+    }
+    void watchSleep()
+    {
+        // D-Bus signals need a real slot, which this class has none of (no moc): QTimer::start() is one.
+        sleepSignal.setSingleShot(true); sleepSignal.setInterval(0);
+        QDBusConnection::systemBus().connect("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                                             "PrepareForSleep", &sleepSignal, SLOT(start()));
+        connect(&sleepSignal, &QTimer::timeout, this, [this] {
+            if (!asWebcam || !camera || camera->state() != QProcess::Running || fd < 0) { sleepLock = {}; return; }
+            const bool sleeping = logind().property("PreparingForSleep").toBool();
+            if (!sleeping) holdSleep();
+            ::kill(camera->processId(), sleeping ? SIGUSR1 : SIGUSR2);
+        });
+    }
+
     // ---------- service connection ----------
     void connectService()
     {
@@ -229,12 +351,13 @@ private:
         if (s < 0 || ::connect(s, reinterpret_cast<sockaddr *>(&a), sizeof a) < 0) {
             const bool denied = errno == EACCES;
             if (s >= 0) ::close(s);
+            if (standalone) { status->setText({}); runCamera(); return; }
             if (denied) say("No permission to control the camera", "Run the installer again from your own account with sudo.");
             else say("The camera service isn't running", "Apps can't see the phone camera until it is started.");
             status->setText({}); start->setVisible(!denied);
             return;
         }
-        fd = s; wish = -1; start->hide();
+        fd = s; wish = -1; start->hide(); cameraError.clear();
         notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
         connect(notifier, &QSocketNotifier::activated, this, [this] { readService(); });
         updatePreviewWish();
@@ -354,12 +477,29 @@ private:
     }
 };
 
+// Settings and socket belong to the user. Settings of an installed service are taken over the first time.
+static void prepareStandalone()
+{
+    standalone = true;
+    const QString conf = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/droidcam-uvc.conf";
+    const QString run = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/droidcam-uvc";
+    if (!qEnvironmentVariableIsSet("DROIDCAM_UVC_CONF")) qputenv("DROIDCAM_UVC_CONF", QFile::encodeName(conf));
+    if (!qEnvironmentVariableIsSet("DROIDCAM_UVC_SOCK")) qputenv("DROIDCAM_UVC_SOCK", QFile::encodeName(run + "/control.sock"));
+    QDir().mkpath(QFileInfo(sockPath()).path());
+    if (QFile::exists(confPath())) return;
+    QDir().mkpath(QFileInfo(confPath()).path());
+    if (!QFile::copy("/etc/droidcam-uvc.conf", confPath()))
+        QFile::copy(QCoreApplication::applicationDirPath() + "/droidcam-uvc.conf", confPath());
+    QFile::setPermissions(confPath(), QFile::ReadOwner | QFile::WriteOwner);
+}
+
 #ifndef GUI_TEST
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationName("droidcam-uvc-gui"); app.setApplicationDisplayName("Phone Webcam");
     app.setDesktopFileName("droidcam-uvc-gui");
+    if (app.arguments().contains("--standalone")) prepareStandalone();
     Window w; w.setWindowTitle({}); w.resize(760, 560); w.show();
     return app.exec();
 }

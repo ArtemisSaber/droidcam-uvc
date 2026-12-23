@@ -84,5 +84,10 @@ The tests need no phone, root or devices: PipeWire is a private instance, and th
 that reads the webcam. What they can't cover is the kernel's own driver and the real password prompt.
 
 GitHub Actions runs all of this for every pull request and push to `main`, and keeps the AppImage of each run.
-Pushing a tag such as `v1.0.0` publishes it as a release. It is built on Debian 12, so it runs on
-distributions with glibc 2.36 or newer.
+It is built on Debian 12, so it runs on distributions with glibc 2.36 or newer.
+
+Merging a pull request into `main` releases it: the workflow tags the next version, attests the files and
+publishes them. It is a patch release unless the pull request has the label `minor` or `major`. To check that a
+download was built by this repository's workflow:
+
+    gh attestation verify Phone_Webcam-x86_64.AppImage --repo ArtemisSaber/droidcam-uvc

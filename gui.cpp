@@ -84,7 +84,9 @@ public:
     std::function<void()> resized;
 protected:
     void resizeEvent(QResizeEvent *e) override { QWidget::resizeEvent(e); if (resized) resized(); }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)            // older versions don't tell; the next resize corrects it
     bool event(QEvent *e) override { if (e->type() == QEvent::DevicePixelRatioChange && resized) resized(); return QWidget::event(e); }
+#endif
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);

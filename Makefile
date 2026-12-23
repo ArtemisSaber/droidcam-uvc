@@ -41,6 +41,7 @@ $(T)/gui/unit_gui: tests/unit_gui.cpp tests/check.h gui.cpp
 	$(CXX) $(CXXFLAGS) $(TFLAGS) -o $@ $< $(shell pkg-config --libs Qt6Widgets Qt6Network Qt6DBus)
 
 check: $(T)/unit_phone $(T)/unit_usb $(T)/gui/unit_gui
+	tests/next_version.sh
 	$(T)/unit_phone
 	$(T)/unit_usb
 	ASAN_OPTIONS=detect_leaks=0 $(T)/gui/unit_gui

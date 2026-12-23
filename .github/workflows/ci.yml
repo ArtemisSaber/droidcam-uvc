@@ -1,10 +1,10 @@
 # Every push and pull request: build, unit tests, end-to-end tests, AppImage.
-# A tag like v1.2.3 also publishes the AppImage as a GitHub release.
+# Merging a pull request into main also publishes the AppImage: the next version is tagged and released
+# here, with an attestation that this workflow built it. There is no other way to release.
 name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -69,21 +69,60 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, appimage]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: write          # the tag and the release
+      pull-requests: read      # the merged pull request's labels
+      id-token: write          # proves to Sigstore which workflow this is
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0       # all tags
+          persist-credentials: false
+      - name: Choose the version
+        id: version
+        run: |
+          if [ -n "$(git tag --points-at "$GITHUB_SHA" 'v*')" ]; then
+            echo "This commit is already released."; exit 0
+          fi
+          merged=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA/pulls" --jq \
+            'map(select(.merged_at != null and .base.ref == "main"))[0] // empty | "merged " + ([.labels[].name] | join(" "))')
+          if [ -z "$merged" ]; then
+            echo "Not a merged pull request: nothing to release."; exit 0
+          fi
+          labels=${merged#merged }
+          last=$(git tag --list 'v*' --sort=-version:refname | head -n 1)
+          tag=$(.github/next-version.sh "$last" "$labels")
+          echo "Releasing $tag (after ${last:-nothing})"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.version.outputs.tag
         with:
           name: Phone_Webcam-x86_64
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          path: release
+      - name: Checksums
+        if: steps.version.outputs.tag
+        working-directory: release
         run: |
           chmod 755 Phone_Webcam-x86_64.AppImage
           sha256sum Phone_Webcam-x86_64.AppImage > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes Phone_Webcam-x86_64.AppImage SHA256SUMS
+      # Before publishing, so that nothing is ever released without one.
+      - name: Attest
+        if: steps.version.outputs.tag
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Tag and publish
+        if: steps.version.outputs.tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh attestation verify release/Phone_Webcam-x86_64.AppImage --repo "$GH_REPO"
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Phone Webcam $TAG" --generate-notes release/*

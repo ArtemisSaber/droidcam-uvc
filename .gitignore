@@ -1,0 +1,7 @@
+# built by make
+/droidcam-uvc
+/droidcam-uvc-gui
+/droidcam-pipewire
+/build/
+*.AppImage
+__pycache__/

@@ -7,6 +7,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,15 @@ struct view { int rot; bool mirror, fill; };
 struct settings { char host[256]; int port; struct view view; int only, fps; };   /* fps 0 = any */
 static struct settings g_set = { .only = ANY_SIZE };         /* guarded by mtx */
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER, start_gate = PTHREAD_MUTEX_INITIALIZER;
+static sem_t started;
+
+/* First thing in every thread. The sandbox must not close before libc has finished setting the
+ * thread up, since libc aborts if a call it needs there is refused. */
+static void wait_for_sandbox(void)
+{
+    sem_post(&started);
+    pthread_mutex_lock(&start_gate); pthread_mutex_unlock(&start_gate);
+}
 
 static struct settings get_settings(void)
 {
@@ -336,7 +346,7 @@ static void offer_preview(const uint8_t *jpg, size_t len, const struct job *j, s
 static void *preview_thread(void *arg)
 {
     (void)arg;
-    pthread_mutex_lock(&start_gate); pthread_mutex_unlock(&start_gate);   /* wait for the sandbox */
+    wait_for_sandbox();
     for (;;) {
         pthread_mutex_lock(&mtx);
         while (!raw.jpg) pthread_cond_wait(&raw_cond, &mtx);
@@ -459,7 +469,7 @@ static void *phone_thread(void *arg)
 {
     (void)arg; bool switching = false;
     int proto = 0;               /* 5 or 3 once the phone has sent video that way, 0 = not known */
-    pthread_mutex_lock(&start_gate); pthread_mutex_unlock(&start_gate);   /* wait for the sandbox */
+    wait_for_sandbox();
     for (;;) {
         struct job j;
         pthread_mutex_lock(&mtx);
@@ -560,8 +570,9 @@ void phone_run(int jobs, int frames, int ls, const char *conf, int port)
     g_conf = conf; default_port = g_set.port = port; frames_fd = frames;
     signal(SIGINT, SIG_IGN);                           /* the USB side decides when to stop */
     if ((ctl_evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) die("eventfd");
-    pthread_t t; pthread_mutex_lock(&start_gate);
+    pthread_t t; pthread_mutex_lock(&start_gate); sem_init(&started, 0, 0);
     if (pthread_create(&t, NULL, phone_thread, NULL) || pthread_create(&t, NULL, preview_thread, NULL)) die("pthread_create");
+    for (int i = 0; i < 2; i++) while (sem_wait(&started) < 0) { }
     sandbox_phone();                                   /* covers all threads */
     pthread_mutex_unlock(&start_gate);
 

@@ -16,7 +16,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VHCI "/sys/devices/platform/vhci_hcd.0/"
 #define PAYLOAD 16384            /* one URB of uvcvideo at high speed: 32 * 512 */
 #define EP_IN 0x81
 #define INTERVAL(fps) (10000000 / (fps))               /* in 100 ns units */
@@ -360,12 +359,17 @@ static void read_mode(void)
     if (known) next = m;
 }
 
+static void unplug_and_wait(void)
+{
+    unplug(); npend = 0;
+    for (int i = 0, old = vport; i < 40 && free_port() != old; i++) poll(NULL, 0, 50);
+}
+
 /* Only called while no application is streaming. */
 static void replug(void)
 {
     only = next.only; only_fps = next.fps;
-    unplug(); npend = 0;
-    for (int i = 0, old = vport; i < 40 && free_port() != old; i++) poll(NULL, 0, 50);
+    unplug_and_wait();
     poll(NULL, 0, 200);                                /* let programs notice the unplugging */
     plug_in();
     gen++; send_job();
@@ -381,17 +385,22 @@ void usb_prepare(int jobs)
     struct pollfd p = { jobs, POLLIN, 0 };
     if (poll(&p, 1, 5000) == 1) read_mode();           /* sent as soon as the settings are read */
     only = next.only; only_fps = next.fps;
+    plug_in();
+}
+
+void usb_open(void)
+{
     attach_fd = open(VHCI "attach", O_WRONLY | O_CLOEXEC);
     detach_fd = open(VHCI "detach", O_WRONLY | O_CLOEXEC);
     status_fd = open(VHCI "status", O_RDONLY | O_CLOEXEC);
     if (attach_fd < 0 || detach_fd < 0 || status_fd < 0) die(VHCI "attach (needs root and vhci_hcd)");
-    plug_in();
 }
 
 void usb_run(int jobs, int frames)
 {
     (void)jobs;
     sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGINT);
+    sigaddset(&ss, SIGUSR1); sigaddset(&ss, SIGUSR2);  /* unplug before the PC sleeps, plug in again after */
     sigprocmask(SIG_BLOCK, &ss, NULL);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
     if (sfd < 0) die("signalfd");
@@ -401,16 +410,27 @@ void usb_run(int jobs, int frames)
     send_job();                                        /* tells the preview its size */
     for (;;) {
         struct pollfd pf[4] = { { sfd, POLLIN, 0 }, { usb_fd, POLLIN, 0 }, { frames, POLLIN, 0 }, { jobs_fd, POLLIN, 0 } };
-        const bool waiting = (next.only != only || next.fps != only_fps) && !streaming;
+        const bool waiting = usb_fd >= 0 && (next.only != only || next.fps != only_fps) && !streaming;
         if (waiting && now_ms() - stopped_at >= SETTLE_MS) { replug(); continue; }
         if (poll(pf, 4, waiting ? 100 : -1) < 0) { if (errno == EINTR) continue; die("poll"); }
-        if (pf[0].revents) break;
+        if (pf[0].revents) {
+            struct signalfd_siginfo si;
+            if (read(sfd, &si, sizeof si) != sizeof si) die("signalfd");
+            if (si.ssi_signo == SIGUSR1 && usb_fd >= 0) {
+                unplug_and_wait(); usb_fd = -1; set_streaming(false);
+                logmsg("unplugged for sleep");
+            } else if (si.ssi_signo == SIGUSR2 && usb_fd < 0) {
+                only = next.only; only_fps = next.fps; plug_in(); gen++; send_job();
+                logmsg("plugged in again after sleep");
+            } else if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) break;
+            continue;
+        }
         if (pf[3].revents) read_mode();
         if (pf[1].revents) handle_pdu(usb_fd);
         if (pf[2].revents) read_frames(frames);
         pump(usb_fd);
     }
-    unplug();
+    if (usb_fd >= 0) unplug();
     logmsg("virtual webcam unplugged");
     exit(0);
 }

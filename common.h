@@ -8,6 +8,9 @@
  *
  * They are separate processes with separate users and separate seccomp filters (sandbox.c),
  * connected by two sockets: jobs (what is wanted, and which sizes to offer) and frames (pictures).
+ *
+ * droidcam-pipewire (pipewire.c) runs the same phone side without root: it offers a PipeWire camera
+ * in place of the USB one, so there is no port to protect and both processes run as the user.
  */
 #pragma once
 #include <stdbool.h>
@@ -23,6 +26,9 @@ static const struct { int w, h; } sizes[NSIZES] = { {1280, 720}, {640, 480}, {19
 struct job_msg { uint32_t gen; uint8_t streaming, fmt, size, fps; };
 #define NRATES 4
 static const int rates[NRATES] = { 60, 30, 24, 15 };      /* frames per second, fastest first */
+#ifndef VHCI
+#define VHCI "/sys/devices/platform/vhci_hcd.0/"
+#endif
 #define ANY_SIZE -1              /* offer every size and let the application choose */
 /* phone -> USB side: offer just sizes[only] (or ANY_SIZE), and just this frame rate (or 0 for any) */
 struct mode_msg { int32_t only, fps; };
@@ -32,7 +38,8 @@ void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 _Noreturn void die(const char *what);
 bool recv_all(int fd, void *buf, size_t n);
 
-void usb_prepare(int jobs);                    /* as root: open and attach the virtual port */
+void usb_open(void);                           /* open the virtual port; needs access to it */
+void usb_prepare(int jobs);                    /* attach the camera to it */
 _Noreturn void usb_run(int jobs, int frames);
 int control_socket(const char *dir, uid_t owner);
 _Noreturn void phone_run(int jobs, int frames, int control, const char *conf, int port);
@@ -40,5 +47,6 @@ _Noreturn void phone_run(int jobs, int frames, int control, const char *conf, in
 struct ids { uid_t uid; gid_t gid; };
 struct ids lookup_user(const char *name);
 void drop_to(struct ids id);
+void lock_down(void);                          /* the part of drop_to that needs no root */
 void sandbox_usb(void);
 void sandbox_phone(void);

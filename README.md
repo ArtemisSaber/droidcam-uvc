@@ -73,3 +73,16 @@ Over Wi-Fi every picture is decoded and encoded again, so a malformed JPEG isn't
 **DroidCam itself has no password or encryption.** While it is open on the phone, anyone on the same
 network can connect to port 4747 and watch, whether or not this PC uses Wi-Fi. Close DroidCam when
 you're done; with a USB cable you can turn the phone's Wi-Fi off.
+
+## Development
+
+    make check                       # unit tests; SAN=1 adds the address and undefined-behaviour sanitizers
+    make e2e                         # the real programs with a simulated phone
+    APPIMAGE=Phone_Webcam-x86_64.AppImage make e2e E2E=AppImage
+
+The tests need no phone, root or devices: PipeWire is a private instance, and the test plays the USB host
+that reads the webcam. What they can't cover is the kernel's own driver and the real password prompt.
+
+GitHub Actions runs all of this for every pull request and push to `main`, and keeps the AppImage of each run.
+Pushing a tag such as `v1.0.0` publishes it as a release. It is built on Debian 12, so it runs on
+distributions with glibc 2.36 or newer.

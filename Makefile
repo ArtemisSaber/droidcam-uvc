@@ -22,8 +22,45 @@ droidcam-uvc-gui: gui.cpp
 appimage: droidcam-uvc-gui droidcam-pipewire droidcam-uvc
 	./appimage.sh
 
+# ---------- tests ----------
+# make check: unit tests. make check SAN=1: the same with sanitizers. make e2e: the real programs with a
+# simulated phone; needs PipeWire and Python, but no phone, no root and no devices. E2E=UsbCamera runs one group.
+T = build/test$(if $(SAN),-san)
+TFLAGS = -g -O1 -Wall -Wextra -I. $(if $(SAN),-fsanitize=address$(comma)undefined -fno-sanitize-recover=undefined)
+comma := ,
+TLIBS = -lturbojpeg -lusbmuxd-2.0 -lseccomp -lpthread
+
+$(T)/unit_phone: tests/unit_phone.c tests/check.h phone.c util.c sandbox.c common.h
+	@mkdir -p $(@D)
+	$(CC) $(TFLAGS) -o $@ $< util.c sandbox.c $(TLIBS)
+$(T)/unit_usb: tests/unit_usb.c tests/check.h usb.c util.c sandbox.c common.h
+	@mkdir -p $(@D)
+	$(CC) $(TFLAGS) -o $@ $< util.c sandbox.c $(TLIBS)
+$(T)/gui/unit_gui: tests/unit_gui.cpp tests/check.h gui.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(TFLAGS) -o $@ $< $(shell pkg-config --libs Qt6Widgets Qt6Network Qt6DBus)
+
+check: $(T)/unit_phone $(T)/unit_usb $(T)/gui/unit_gui
+	$(T)/unit_phone
+	$(T)/unit_usb
+	ASAN_OPTIONS=detect_leaks=0 $(T)/gui/unit_gui
+
+# The webcam program with its USB port in a plain folder, and a shim that hands the port to the test.
+$(T)/droidcam-uvc: $(SRC) common.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) '-DVHCI="sys/"' $(LDFLAGS) -o $@ $(SRC) $(TLIBS)
+$(T)/vhci_shim.so: tests/vhci_shim.c
+	@mkdir -p $(@D)
+	$(CC) -O1 -Wall -Wextra -shared -fPIC -o $@ $<
+$(T)/pwclient: tests/pwclient.c
+	@mkdir -p $(@D)
+	$(CC) -O1 -g -Wall -Wextra $(shell pkg-config --cflags libpipewire-0.3) -o $@ $< $(shell pkg-config --libs libpipewire-0.3)
+
+e2e: droidcam-pipewire $(T)/droidcam-uvc $(T)/vhci_shim.so $(T)/pwclient
+	python3 tests/e2e.py -v $(E2E)
+
 clean:
 	rm -f droidcam-uvc droidcam-uvc-gui droidcam-pipewire Phone_Webcam-*.AppImage
 	rm -rf build
 
-.PHONY: all appimage clean
+.PHONY: all appimage clean check e2e

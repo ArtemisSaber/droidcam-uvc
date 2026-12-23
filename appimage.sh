@@ -22,6 +22,7 @@ bundle() {      # bundle FOLDER FILE...: copy the libraries these files need
 
 install -m755 -s droidcam-uvc-gui droidcam-pipewire droidcam-uvc $app/usr/bin/
 install -m644 droidcam-uvc.conf $app/usr/bin/
+install -Dm644 yunet/LICENSE $app/usr/share/licenses/yunet/LICENSE
 qt=$(qtpaths6 --query QT_INSTALL_PLUGINS 2>/dev/null || qmake6 -query QT_INSTALL_PLUGINS 2>/dev/null || true)
 [ -n "$qt" ] || qt=/usr/lib/qt6/plugins
 for p in platforms/libqxcb.so platforms/libqwayland*.so imageformats/libqjpeg.so imageformats/libqsvg.so \

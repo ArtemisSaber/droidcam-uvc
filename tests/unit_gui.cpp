@@ -20,14 +20,33 @@ static void write(const QString &path, const QByteArray &text, bool exec = false
 
 static void testConfig(const QString &conf)
 {
-    write(conf, "# keep me\nPHONE_IP = 10.0.0.5\nROTATE=-90\nMIRROR=yes\nOTHER=1\nPORT=80\n");
+    write(conf, "# keep me\nPHONE_IP = 10.0.0.5\nROTATE=-90\nMIRROR=yes\nCENTER_STAGE=yes\nOTHER=1\nPORT=80\n");
     Config c; CHECK(c.load());
-    CHECK(c.ip == "10.0.0.5"); CHECK(c.rotate == 270); CHECK(c.mirror); CHECK(c.port == 4747); CHECK(!c.allApps);
+    CHECK(c.ip == "10.0.0.5"); CHECK(c.rotate == 270); CHECK(c.mirror); CHECK(c.center); CHECK(c.port == 4747); CHECK(!c.allApps);
     c.rotate = 90; c.allApps = true; QString err; CHECK(c.save(&err));
     const QByteArray out = contents(conf);
     CHECK(out.startsWith("# keep me\nPHONE_IP=10.0.0.5\nROTATE=90\n")); CHECK(out.contains("OTHER=1\n")); CHECK(out.contains("ALL_APPS=yes\n"));
-    CHECK(out.count("ROTATE=") == 1);
+    CHECK(out.count("\nROTATE=") == 1);
     Config again; CHECK(again.load() && again.allApps && again.rotate == 90);
+}
+
+static void testCenterStage(const QString &conf)
+{
+    write(conf, "PORT=4747\nFILL=yes\n");
+    Window w; CHECK(!w.center->isChecked()); CHECK(w.fill->isEnabled());
+    w.center->click(); CHECK(contents(conf).contains("CENTER_STAGE=yes\n")); CHECK(!w.fill->isEnabled());
+    w.center->click(); CHECK(contents(conf).contains("CENTER_STAGE=no\n")); CHECK(w.fill->isEnabled());
+    CHECK(contents(conf).contains("FILL=yes\n"));
+    w.steady->click(); CHECK(contents(conf).contains("STABILIZE=yes\n"));
+    auto can1080 = [&] { return bool(w.res->model()->flags(w.res->model()->index(w.res->findData("1080p"), 0)) & Qt::ItemIsEnabled); };
+    CHECK(can1080()); w.center->click(); CHECK(!can1080());
+    auto first = [&] { return w.res->itemText(1).startsWith("1920"); };       // FILL=yes: stays wide when turned
+    w.right->click(); CHECK(first()); CHECK(w.fill->isEnabled()); w.fill->click(); CHECK(!first());
+    w.right->click(); CHECK(first());
+    w.autoRotate->click(); CHECK(contents(conf).contains("AUTO_ROTATE=yes\n")); CHECK(!w.left->isEnabled() && !w.right->isEnabled());
+    w.gotStatus("phone=idle\nrotate=270\n"); CHECK(contents(conf).contains("\nROTATE=270\n"));      // what was found is kept
+    w.autoRotate->click(); CHECK(w.left->isEnabled());
+    w.gotStatus("phone=idle\nrotate=0\n"); CHECK(w.cfg.rotate == 270);
 }
 
 static void testAllApps(const QString &conf, const QString &calls)
@@ -69,6 +88,6 @@ int main(int argc, char **argv)
 
     prepareStandalone();
     CHECK(QFile::exists(conf)); CHECK(!(QFile::permissions(conf) & (QFile::ReadGroup | QFile::ReadOther)));
-    testConfig(conf); testAllApps(conf, calls);
+    testConfig(conf); testCenterStage(conf); testAllApps(conf, calls);
     return finish("gui");
 }

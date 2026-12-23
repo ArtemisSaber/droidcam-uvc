@@ -28,9 +28,9 @@ static uint8_t *slot; static size_t slot_len;          /* newest complete pictur
 static int jobs_fd, usb_fd, attach_fd, detach_fd, status_fd, vport;
 
 /* Which sizes are offered, in descriptor order: frame index i + 1 is sizes[offer[fmt][i]]. */
-static int only = ANY_SIZE, noffer[3], offer[3][NSIZES];
+static int only = ANY_SIZE, noffer[3], offer[3][NSIZES]; static bool tall;
 static int only_fps, noffer_fps, offer_fps[NRATES];    /* the same for frame rates; 0 = any */
-static struct mode_msg next = { ANY_SIZE, 0 };         /* applied once no application uses the camera */
+static struct mode_msg next = { ANY_SIZE, 0, 0 };         /* applied once no application uses the camera */
 static int64_t stopped_at;                             /* when the last one stopped, in ms */
 #define SETTLE_MS 1000                                 /* applications often stop and restart at once */
 
@@ -43,9 +43,9 @@ static void choose_sizes(void)
 {
     noffer[FMT_MJPEG] = noffer[FMT_YUYV] = 0;
     for (int i = 0; i < NSIZES; i++) {
-        if (only != ANY_SIZE && only != i) continue;
+        if (!offered(only, tall, i)) continue;
         offer[FMT_MJPEG][noffer[FMT_MJPEG]++] = i;
-        if (i < NYUYV) offer[FMT_YUYV][noffer[FMT_YUYV]++] = i;
+        if (i % NWIDE < NYUYV) offer[FMT_YUYV][noffer[FMT_YUYV]++] = i;
     }
     noffer_fps = 0;
     for (int i = 0; i < NRATES; i++) if (!only_fps || only_fps == rates[i]) offer_fps[noffer_fps++] = rates[i];
@@ -329,7 +329,7 @@ static int free_port(void)
 static void plug_in(void)
 {
     choose_sizes(); build_config(); memset(&probe, 0, sizeof probe); fix_probe(&probe);
-    if (only != ANY_SIZE) want_size = only;            /* the preview follows the chosen size */
+    want_size = like_size(only, tall, want_size);      /* the preview follows the chosen size */
     int sv[2], bufsz = 1 << 20;
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) die("socketpair");
     setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof bufsz);
@@ -353,7 +353,7 @@ static void read_mode(void)
     struct mode_msg m;
     ssize_t r = recv(jobs_fd, &m, sizeof m, MSG_DONTWAIT);
     if (r == 0) { logmsg("the phone side stopped"); exit(1); }
-    if (r != sizeof m || m.only < ANY_SIZE || m.only >= NSIZES) return;
+    if (r != sizeof m || m.only < UP_TO_720P || m.only >= NWIDE || (m.tall & ~1)) return;
     bool known = m.fps == 0;
     for (int i = 0; i < NRATES; i++) known |= m.fps == rates[i];
     if (known) next = m;
@@ -368,13 +368,15 @@ static void unplug_and_wait(void)
 /* Only called while no application is streaming. */
 static void replug(void)
 {
-    only = next.only; only_fps = next.fps;
+    only = next.only; only_fps = next.fps; tall = next.tall;
     unplug_and_wait();
     poll(NULL, 0, 200);                                /* let programs notice the unplugging */
     plug_in();
     gen++; send_job();
     char s[24] = "all sizes", f[24] = "all frame rates";
-    if (only != ANY_SIZE) snprintf(s, sizeof s, "only %dx%d", sizes[only].w, sizes[only].h);
+    if (only == UP_TO_720P) snprintf(s, sizeof s, "up to %s", tall ? "720x1280" : "1280x720");
+    else if (only != ANY_SIZE) snprintf(s, sizeof s, "only %dx%d", sizes[only + tall * NWIDE].w, sizes[only + tall * NWIDE].h);
+    else if (tall) snprintf(s, sizeof s, "all upright sizes");
     if (only_fps) snprintf(f, sizeof f, "only %d fps", only_fps);
     logmsg("virtual webcam plugged in again, offering %s, %s", s, f);
 }
@@ -384,7 +386,7 @@ void usb_prepare(int jobs)
     jobs_fd = jobs;
     struct pollfd p = { jobs, POLLIN, 0 };
     if (poll(&p, 1, 5000) == 1) read_mode();           /* sent as soon as the settings are read */
-    only = next.only; only_fps = next.fps;
+    only = next.only; only_fps = next.fps; tall = next.tall;
     plug_in();
 }
 
@@ -410,7 +412,7 @@ void usb_run(int jobs, int frames)
     send_job();                                        /* tells the preview its size */
     for (;;) {
         struct pollfd pf[4] = { { sfd, POLLIN, 0 }, { usb_fd, POLLIN, 0 }, { frames, POLLIN, 0 }, { jobs_fd, POLLIN, 0 } };
-        const bool waiting = usb_fd >= 0 && (next.only != only || next.fps != only_fps) && !streaming;
+        const bool waiting = usb_fd >= 0 && (next.only != only || next.fps != only_fps || next.tall != tall) && !streaming;
         if (waiting && now_ms() - stopped_at >= SETTLE_MS) { replug(); continue; }
         if (poll(pf, 4, waiting ? 100 : -1) < 0) { if (errno == EINTR) continue; die("poll"); }
         if (pf[0].revents) {
@@ -420,7 +422,7 @@ void usb_run(int jobs, int frames)
                 unplug_and_wait(); usb_fd = -1; set_streaming(false);
                 logmsg("unplugged for sleep");
             } else if (si.ssi_signo == SIGUSR2 && usb_fd < 0) {
-                only = next.only; only_fps = next.fps; plug_in(); gen++; send_job();
+                only = next.only; only_fps = next.fps; tall = next.tall; plug_in(); gen++; send_job();
                 logmsg("plugged in again after sleep");
             } else if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT) break;
             continue;

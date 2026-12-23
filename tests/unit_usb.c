@@ -32,7 +32,12 @@ static void test_descriptors(void)
     only = ANY_SIZE; only_fps = 0; check_descriptors(3, 2, 4);
     only = 2; only_fps = 60; check_descriptors(1, 0, 1);   /* 1080p has no uncompressed format */
     only = 1; only_fps = 0; check_descriptors(1, 1, 4);
-    only = ANY_SIZE; only_fps = 0; choose_sizes(); build_config();
+    only = UP_TO_720P; check_descriptors(2, 2, 4);         /* center stage */
+    tall = true; only = ANY_SIZE; check_descriptors(3, 2, 4);
+    for (int i = 0; i < 3; i++) CHECK(sizes[offer[FMT_MJPEG][i]].h > sizes[offer[FMT_MJPEG][i]].w);
+    only = UP_TO_720P; check_descriptors(2, 2, 4); CHECK(like_size(only, tall, 2) == 3 && like_size(only, tall, 1) == 4);
+    tall = false; only = ANY_SIZE; only_fps = 0; choose_sizes(); build_config();
+    CHECK(like_size(only, tall, 5) == 2);
 }
 
 static int set_cur(int cs, int fmt, int frame, uint32_t interval)

@@ -28,7 +28,7 @@ if ! grep -q '^ROTATE=' /etc/droidcam-uvc.conf 2>/dev/null; then    # new or old
     chmod 644 /etc/droidcam-uvc.conf
 fi
 # Settings that are new since the file was made, each with its explanation.
-for key in PORT RESOLUTION FPS; do
+for key in PORT AUTO_ROTATE CENTER_STAGE STABILIZE RESOLUTION FPS; do
     grep -q "^$key=" /etc/droidcam-uvc.conf && continue
     { echo; awk -v RS= -v key="$key" '$0 ~ "\n" key "="' droidcam-uvc.conf; } >> /etc/droidcam-uvc.conf
 done

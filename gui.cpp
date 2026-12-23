@@ -22,9 +22,12 @@ static bool standalone = false;
 static QString confPath() { return qEnvironmentVariable("DROIDCAM_UVC_CONF", "/etc/droidcam-uvc.conf"); }
 static QString sockPath() { return qEnvironmentVariable("DROIDCAM_UVC_SOCK", "/run/droidcam-uvc/control.sock"); }
 
+// When this program was built. An open window stays what it was when the file is replaced, so it says which one it is.
+static QString built() { return QLocale().toString(QFileInfo(QCoreApplication::applicationFilePath()).lastModified(), "d MMM yyyy, HH:mm"); }
+
 // ---------- config file: comments and unknown lines are kept ----------
 struct Config {
-    QString ip, resolution = "auto", fps = "auto"; int rotate = 0, port = 4747; bool mirror = false, fill = false, allApps = false;
+    QString ip, resolution = "auto", fps = "auto"; int rotate = 0, port = 4747; bool mirror = false, fill = false, center = false, steady = false, autoRotate = false, allApps = false;
 
     static bool yes(const QString &v) { const auto l = v.toLower(); return l == "yes" || l == "true" || l == "1"; }
     bool load()
@@ -39,6 +42,9 @@ struct Config {
             else if (k == "ROTATE") rotate = v.toInt() % 90 ? 0 : ((v.toInt() % 360) + 360) % 360;
             else if (k == "MIRROR") mirror = yes(v);
             else if (k == "FILL") fill = yes(v);
+            else if (k == "CENTER_STAGE") center = yes(v);
+            else if (k == "AUTO_ROTATE") autoRotate = yes(v);
+            else if (k == "STABILIZE") steady = yes(v);
             else if (k == "ALL_APPS") allApps = yes(v);
             else if (k == "RESOLUTION") resolution = v;
             else if (k == "FPS") fps = v;
@@ -53,7 +59,9 @@ struct Config {
         QStringList lines = QString::fromUtf8(f.readAll()).split('\n');
         while (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
         QList<QPair<QString, QString>> values = { { "PHONE_IP", ip }, { "ROTATE", QString::number(rotate) },
-            { "MIRROR", mirror ? "yes" : "no" }, { "FILL", fill ? "yes" : "no" },
+            { "AUTO_ROTATE", autoRotate ? "yes" : "no" },
+            { "MIRROR", mirror ? "yes" : "no" }, { "FILL", fill ? "yes" : "no" }, { "CENTER_STAGE", center ? "yes" : "no" },
+            { "STABILIZE", steady ? "yes" : "no" },
             { "RESOLUTION", resolution }, { "FPS", fps }, { "PORT", QString::number(port) } };
         if (standalone) values << qMakePair(QString("ALL_APPS"), QString(allApps ? "yes" : "no"));
         for (const auto &[k, v] : values) {
@@ -110,7 +118,7 @@ protected:
 class Window : public QWidget {
 public:
     Config cfg; Preview *preview; QLabel *status; QLineEdit *address;
-    QToolButton *left, *right, *mirror, *fill; QComboBox *res, *rate; QSpinBox *port; QPushButton *find, *start, *all;
+    QToolButton *left, *right, *mirror, *fill; QCheckBox *center, *steady, *autoRotate; QComboBox *res, *rate; QSpinBox *port; QPushButton *find, *start, *all;
 
     Window()
     {
@@ -124,7 +132,13 @@ public:
         left = button("Rotate left", "object-rotate-left", "Turn the picture a quarter turn to the left", false);
         right = button("Rotate right", "object-rotate-right", "Turn the picture a quarter turn to the right", false);
         mirror = button("Mirror", "object-flip-horizontal", "Flip left and right. Leave this off for head tracking.", true);
-        fill = button("Crop to fill", "transform-crop", "Crop the picture instead of showing black bars", true);
+        fill = button("Crop to fill", "transform-crop", "Crop the picture instead of showing black bars.\nTurned a quarter turn: keep it wide, instead of upright.", true);
+        center = new QCheckBox("&Center stage");
+        center->setToolTip("Other people nearby stay in view too.\nLeave this off for head tracking.");
+        steady = new QCheckBox("&Stabilize");
+        steady->setToolTip("For a phone that is held in the hand, or on a desk that shakes.\nIt needs something in the background to go by, not just a plain wall.");
+        autoRotate = new QCheckBox("&Auto-rotate");
+        autoRotate->setToolTip("Checks which way up your face is, so it needs a face in view.\nAn app gets an upright or wide picture to match when it next opens the camera.");
         status = new QLabel; status->setWordWrap(true); status->setTextFormat(Qt::PlainText);
         address = new QLineEdit; address->setPlaceholderText("Not set (USB cable only)"); address->setClearButtonEnabled(true);
         address->setToolTip("The IP address shown in the DroidCam app.\nA USB cable is always tried first.\n\nDroidCam has no password: while it is open, anyone on the\nsame Wi-Fi can connect to the phone and watch.");
@@ -136,9 +150,7 @@ public:
         tools->addStretch(); for (auto *b : { left, right, mirror, fill }) tools->addWidget(b);
         tools->addStretch();
         res = new QComboBox;
-        const QString x = QString(" ") + QChar(0xD7) + " ";
-        res->addItem("Automatic (each app chooses)", "auto"); res->addItem("1920" + x + "1080", "1080p");
-        res->addItem("1280" + x + "720", "720p"); res->addItem("640" + x + "480", "480p");
+        res->addItem("Automatic (each app chooses)", "auto"); for (const char *r : { "1080p", "720p", "480p" }) res->addItem(sizeName(r), r);
         res->setToolTip("The size apps get from this camera.\nAn app may still shrink the picture before sending it to others.");
         auto *net = new QGridLayout; net->setColumnStretch(1, 1);
         auto *rl = new QLabel("&Resolution:"); rl->setBuddy(res);
@@ -152,9 +164,20 @@ public:
         auto *pl = new QLabel("&Port:"); pl->setBuddy(port);
         auto *r0 = new QHBoxLayout; r0->addWidget(res, 1); r0->addWidget(fl); r0->addWidget(rate);
         auto *r1 = new QHBoxLayout; r1->addWidget(address, 1); r1->addWidget(pl); r1->addWidget(port); r1->addWidget(find);
-        net->addWidget(rl, 0, 0); net->addLayout(r0, 0, 1); net->addWidget(lbl, 1, 0); net->addLayout(r1, 1, 1);
+        net->addWidget(rl, 0, 0); net->addLayout(r0, 0, 1); net->addWidget(lbl, 4, 0); net->addLayout(r1, 4, 1);
+        auto *cl = new QLabel("Zooms in on your face and follows it. Limits the resolution to 720p.");
+        cl->setWordWrap(true); cl->setForegroundRole(QPalette::PlaceholderText);
+        net->addWidget(center, 1, 0); net->addWidget(cl, 1, 1);
+        auto *sl = new QLabel("Evens out camera shake. Cuts a little off the edges.");
+        sl->setWordWrap(true); sl->setForegroundRole(QPalette::PlaceholderText);
+        net->addWidget(steady, 2, 0); net->addWidget(sl, 2, 1);
+        auto *al = new QLabel("Turns the picture when your face isn't upright, a quarter turn at a time.");
+        al->setWordWrap(true); al->setForegroundRole(QPalette::PlaceholderText);
+        net->addWidget(autoRotate, 3, 0); net->addWidget(al, 3, 1);
         all = new QPushButton(QIcon::fromTheme("camera-web"), {}); all->setVisible(standalone);
-        net->addWidget(all, 2, 1, Qt::AlignLeft);
+        net->addWidget(all, 5, 1, Qt::AlignLeft);
+        auto *made = new QLabel("Built " + built()); made->setForegroundRole(QPalette::PlaceholderText);
+        net->addWidget(made, 5, 1, Qt::AlignRight | Qt::AlignVCenter);
         auto *st = new QHBoxLayout; st->addWidget(status, 1); st->addWidget(start);
         auto *v = new QVBoxLayout(this);
         v->addWidget(preview, 1); v->addLayout(tools); v->addLayout(net); v->addLayout(st);
@@ -166,7 +189,10 @@ public:
         connect(left, &QToolButton::clicked, this, [this] { turn(-90); });
         connect(right, &QToolButton::clicked, this, [this] { turn(90); });
         connect(mirror, &QToolButton::toggled, this, [this](bool on) { cfg.mirror = on; save(); });
-        connect(fill, &QToolButton::toggled, this, [this](bool on) { cfg.fill = on; save(); });
+        connect(fill, &QToolButton::toggled, this, [this](bool on) { cfg.fill = on; save(); showChoices(); });
+        connect(center, &QCheckBox::toggled, this, [this](bool on) { cfg.center = on; save(); showChoices(); });
+        connect(autoRotate, &QCheckBox::toggled, this, [this](bool on) { cfg.autoRotate = on; save(); showChoices(); });
+        connect(steady, &QCheckBox::toggled, this, [this](bool on) { cfg.steady = on; save(); });
         connect(all, &QPushButton::clicked, this, [this] { if (cfg.allApps) setAllApps(false); else askAllApps(); });
         connect(res, &QComboBox::activated, this, [this] { setResolution(res->currentData().toString()); });
         connect(rate, &QComboBox::activated, this, [this] { const QString f = rate->currentData().toString(); if (f != cfg.fps) { cfg.fps = f; save(); } });
@@ -213,13 +239,28 @@ private:
     }
     void showConfig()
     {
-        const QSignalBlocker a(mirror), b(fill), c(port);
+        const QSignalBlocker a(mirror), b(fill), c(port), d(center), e(steady), g(autoRotate);
         all->setText(cfg.allApps ? "Turn off for all apps" : "Show in all apps");
         all->setToolTip(cfg.allApps ? "Go back to a camera that needs no password.\nOnly apps that support PipeWire cameras can see that one."
             : "Make the phone a normal webcam (/dev/video) that every app can see.\nAsks for your password each time Phone Webcam starts.");
-        mirror->setChecked(cfg.mirror); fill->setChecked(cfg.fill); address->setText(cfg.ip);
+        mirror->setChecked(cfg.mirror); fill->setChecked(cfg.fill); center->setChecked(cfg.center); steady->setChecked(cfg.steady); autoRotate->setChecked(cfg.autoRotate); showChoices(); address->setText(cfg.ip);
         res->setCurrentIndex(qMax(0, res->findData(cfg.resolution)));
         rate->setCurrentIndex(qMax(0, rate->findData(cfg.fps))); port->setValue(cfg.port);
+    }
+    // Turned a quarter turn, apps get an upright picture, unless it is cropped to a wide one.
+    bool upright() const { return cfg.rotate % 180 && !cfg.fill; }
+    QString sizeName(const QString &r) const
+    {
+        const QString x = QString(" ") + QChar(0xD7) + " ", h = r.chopped(1), w = r == "1080p" ? "1920" : r == "720p" ? "1280" : "640";
+        return upright() ? h + x + w : w + x + h;
+    }
+    // Center stage never has black bars to crop, and 1080p can't be chosen with it. The choices are kept for later.
+    void showChoices()
+    {
+        fill->setEnabled(!cfg.center || cfg.rotate % 180 || cfg.autoRotate);
+        left->setEnabled(!cfg.autoRotate); right->setEnabled(!cfg.autoRotate);
+        for (int i = 1; i < res->count(); i++) res->setItemText(i, sizeName(res->itemData(i).toString()));
+        if (auto *m = qobject_cast<QStandardItemModel *>(res->model())) m->item(res->findData("1080p"))->setEnabled(!cfg.center);
     }
     void save()
     {
@@ -229,7 +270,7 @@ private:
                              + (standalone ? "" : "\n\nRun the installer again to fix the permissions."));
         cfg.load(); showConfig();
     }
-    void turn(int by) { cfg.rotate = (cfg.rotate + (cfg.mirror ? -by : by) + 360) % 360; save(); }
+    void turn(int by) { cfg.rotate = (cfg.rotate + (cfg.mirror ? -by : by) + 360) % 360; save(); showChoices(); }
     void setResolution(const QString &r)
     {
         if (r == cfg.resolution) return;
@@ -400,12 +441,17 @@ private:
         QImage i = QImage::fromData(jpeg, "JPEG");
         if (!i.isNull()) { preview->image = i; preview->update(); }
     }
+public:
     void gotStatus(const QString &text)
     {
         QHash<QString, QString> s;
         for (const QString &l : text.split('\n')) s[l.section('=', 0, 0)] = l.section('=', 1);
         phone = s["phone"];
         used = s["in_use"] == "1";
+        // Keep what auto-rotate found: the picture then starts that way next time, and stays when it is turned off.
+        if (cfg.autoRotate && s.contains("rotate") && s["rotate"].toInt() != cfg.rotate) {
+            cfg.rotate = s["rotate"].toInt(); QString err; cfg.save(&err); showChoices();
+        }
         const QString use = used ? "An app is using the camera at " + s["app_size"].replace('x', QChar(0xD7)) + "."
                                  : QString("No app is using the camera right now.");
         if (phone == "streaming") {
@@ -414,13 +460,16 @@ private:
             if (want && got * 100 > want * 115) size += " reduced to " + cfg.fps;
             // The app keeps what it started with; a choice applies when it next opens the camera. Only a lower rate works at once.
             QStringList later;
-            if (cfg.resolution != "auto" && s["app_size"].section('x', 1) + "p" != cfg.resolution) later << res->currentText();
+            const int appW = s["app_size"].section('x', 0, 0).toInt(), appH = s["app_size"].section('x', 1).toInt();
+            const QString app = QString::number(qMin(appW, appH)) + "p";
+            const QString chosen = cfg.center && (cfg.resolution == "1080p" || (cfg.resolution == "auto" && app == "1080p")) ? "720p" : cfg.resolution;
+            if ((chosen != "auto" && app != chosen) || (appH > appW) != upright()) later << sizeName(chosen == "auto" ? app : chosen);
             if (want > s["app_fps"].toInt()) later << rate->currentText();
             QString t;
             if (used) t = "Connected over " + s["via"] + " (" + size + "). " + use
                         + (later.isEmpty() ? QString() : " It will get " + later.join(" at ") + " the next time it turns the camera on.");
             else t = "Connected over " + s["via"] + ". No app is using the camera. The phone sends " + size
-                   + (cfg.resolution == "auto" ? "; apps can use up to 1920" + QString(QChar(0xD7)) + "1080." : QString("."));
+                   + (cfg.resolution == "auto" ? "; apps can use up to " + sizeName(cfg.center ? "720p" : "1080p") + "." : QString("."));
             if (want == 60 && got && got < 50) t += " For 60 fps, also set Target FPS to 60 in DroidCam's settings on the phone.";
             status->setText(t);
             return;
@@ -436,6 +485,7 @@ private:
         else say("Connecting to the phone" + QString(QChar(0x2026)), "");
     }
 
+private:
     // ---------- look for DroidCam on the directly connected networks ----------
     void findPhone()
     {
@@ -502,6 +552,7 @@ int main(int argc, char **argv)
     app.setApplicationName("droidcam-uvc-gui"); app.setApplicationDisplayName("Phone Webcam");
     app.setDesktopFileName("droidcam-uvc-gui");
     if (app.arguments().contains("--standalone")) prepareStandalone();
+    fprintf(stderr, "Phone Webcam, built %s\n", qPrintable(built()));
     Window w; w.setWindowTitle({}); w.resize(760, 560); w.show();
     return app.exec();
 }

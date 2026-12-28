@@ -8,9 +8,13 @@
 // With --standalone (what the AppImage uses) there is no service: the window
 // runs the camera itself, as the user, for as long as it is open: droidcam-pipewire, or
 // "droidcam-uvc -u" for a webcam every app can see, which asks for the password.
+// Closing the window hides it instead: the app stays in the tray and the camera keeps
+// running for other apps, until Phone Webcam is quit from the tray menu. Starting it
+// again does not open a second camera: it asks the running one to show its window.
 #include <QtDBus>
 #include <QtNetwork>
 #include <QtWidgets>
+#include <QSystemTrayIcon>                    // Qt 6 moved it here, out of QtWidgets
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -21,6 +25,13 @@
 static bool standalone = false;
 static QString confPath() { return qEnvironmentVariable("DROIDCAM_UVC_CONF", "/etc/droidcam-uvc.conf"); }
 static QString sockPath() { return qEnvironmentVariable("DROIDCAM_UVC_SOCK", "/run/droidcam-uvc/control.sock"); }
+
+// The icon of the window and of the tray: the theme's camera, or the picture the AppImage carries itself.
+static QIcon appIcon()
+{
+    if (QIcon i = QIcon::fromTheme("camera-web"); !i.isNull()) return i;
+    return QIcon(QCoreApplication::applicationDirPath() + "/../../droidcam-uvc-gui.svg");
+}
 
 // When this program was built. An open window stays what it was when the file is replaced, so it says which one it is.
 static QString built() { return QLocale().toString(QFileInfo(QCoreApplication::applicationFilePath()).lastModified(), "d MMM yyyy, HH:mm"); }
@@ -123,7 +134,7 @@ public:
     Window()
     {
         setWindowTitle("Phone Webcam");
-        setWindowIcon(QIcon::fromTheme("camera-web"));
+        setWindowIcon(appIcon());
         preview = new Preview;
         auto button = [](const QString &text, const char *icon, const QString &tip, bool toggle) {
             auto *b = new QToolButton; b->setText(text); b->setIcon(QIcon::fromTheme(icon)); b->setToolTip(tip);
@@ -211,6 +222,7 @@ public:
         preview->resized = [this] { settle.start(); };
         connect(&retry, &QTimer::timeout, this, [this] { if (fd < 0) connectService(); });
         if (standalone) watchSleep();
+        if (standalone && QSystemTrayIcon::isSystemTrayAvailable()) makeTray();
         retry.start(standalone ? 250 : 1000);
         connectService();
     }
@@ -222,11 +234,20 @@ public:
         if (!camera->waitForFinished(2000)) { camera->kill(); camera->waitForFinished(500); }
     }
 
+    // Bring the window back: from the tray, or from a start that found one already running.
+    void showWindow() { show(); raise(); activateWindow(); }
+
 protected:
     // The phone's camera only runs for us while the window can actually be seen.
     void showEvent(QShowEvent *e) override { QWidget::showEvent(e); updatePreviewWish(); }
     void hideEvent(QHideEvent *e) override { QWidget::hideEvent(e); updatePreviewWish(); }
     void changeEvent(QEvent *e) override { QWidget::changeEvent(e); if (e->type() == QEvent::WindowStateChange) updatePreviewWish(); }
+    void closeEvent(QCloseEvent *e) override
+    {
+        if (!tray) { QWidget::closeEvent(e); return; }
+        hide();                                  // the camera keeps running; quit it from the tray menu
+        e->ignore();
+    }
 
 private:
     int fd = -1; QSocketNotifier *notifier = nullptr; QTimer retry, settle; QByteArray buf = QByteArray(1 << 16, 0);
@@ -442,6 +463,26 @@ private:
         if (!i.isNull()) { preview->image = i; preview->update(); }
     }
 public:
+    // ---------- tray: the app outlives the window ----------
+    QSystemTrayIcon *tray = nullptr;
+    // The constructor builds the tray only where the desktop has one; the test, which has none, calls this itself.
+    void makeTray()
+    {
+        tray = new QSystemTrayIcon(appIcon(), this);
+        tray->setToolTip("Phone Webcam");
+        auto *menu = new QMenu;
+        menu->addAction("Show window", this, [this] { showWindow(); });
+        menu->addAction("Quit", this, [] { QApplication::quit(); });
+        tray->setContextMenu(menu);
+        connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
+            if (r != QSystemTrayIcon::Trigger && r != QSystemTrayIcon::DoubleClick) return;
+            if (isVisible() && !isMinimized()) hide();
+            else showWindow();
+        });
+        tray->show();
+        qApp->setQuitOnLastWindowClosed(false);            // closing the window is not quitting
+    }
+
     void gotStatus(const QString &text)
     {
         QHash<QString, QString> s;
@@ -545,6 +586,49 @@ static void prepareStandalone()
     QFile::setPermissions(confPath(), QFile::ReadOwner | QFile::WriteOwner);
 }
 
+// ---------- one instance ----------
+// The tray keeps an instance running after its window is closed, and DroidCam accepts only one
+// connection, so a second start must not be a second camera. A start that finds the socket of a
+// running one asks it to show its window and exits. The socket lives in the user's runtime dir,
+// like the standalone control socket.
+// Returns: >= 0 the listening socket to answer on, 1 another instance is running, -1 no lock
+// could be taken and this start runs without one.
+static int instanceLock(const QString &path)
+{
+    const QByteArray name = QFile::encodeName(path);
+    sockaddr_un a = {};
+    if (name.isEmpty() || name.size() + 1 > ssize_t(sizeof a.sun_path)) return -1;
+    a.sun_family = AF_UNIX;
+    qstrncpy(a.sun_path, name.constData(), sizeof a.sun_path);
+    QDir().mkpath(QFileInfo(path).path());
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int s = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (s < 0) return -1;
+        if (::connect(s, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0) { ::close(s); return 1; }
+        if (errno != ENOENT && errno != ECONNREFUSED) { ::close(s); return -1; }
+        ::close(s);
+        ::unlink(name.constData());                          // the socket of an instance that died
+        // Non-blocking, so the check below never waits.
+        s = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (s >= 0 && ::bind(s, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0 && ::listen(s, 4) == 0) {
+            // Two starts at once can unlink and rebind under each other. Connect to the name
+            // and see whether this socket is what accepts it: only its owner can.
+            int v = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            bool mine = true;                                // nothing to check with: keep the lock
+            if (v >= 0) {
+                if (::connect(v, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0)
+                    mine = ::accept4(s, nullptr, nullptr, SOCK_CLOEXEC) >= 0;
+                else if (errno == ENOENT || errno == ECONNREFUSED) mine = false;   // the name is not this socket's
+                ::close(v);
+            }
+            if (!mine) { ::close(s); return 1; }             // the other start owns it after all
+            return s;
+        }
+        if (s >= 0) ::close(s);                              // raced: ask the winner instead, once more
+    }
+    return -1;
+}
+
 #ifndef GUI_TEST
 int main(int argc, char **argv)
 {
@@ -553,7 +637,17 @@ int main(int argc, char **argv)
     app.setDesktopFileName("droidcam-uvc-gui");
     if (app.arguments().contains("--standalone")) prepareStandalone();
     fprintf(stderr, "Phone Webcam, built %s\n", qPrintable(built()));
+    const QString run = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const int lock = run.isEmpty() ? -1 : instanceLock(run + "/droidcam-uvc/instance.sock");
+    if (lock == 1) { fprintf(stderr, "Phone Webcam is already running.\n"); return 0; }
     Window w; w.setWindowTitle({}); w.resize(760, 560); w.show();
+    if (lock >= 0) {
+        auto *watch = new QSocketNotifier(lock, QSocketNotifier::Read, &app);
+        QObject::connect(watch, &QSocketNotifier::activated, &app, [lock, &w] {
+            while (::accept4(lock, nullptr, nullptr, SOCK_CLOEXEC) >= 0) { }        // starts that hand over
+            w.showWindow();
+        });
+    }
     return app.exec();
 }
 #endif

@@ -11,7 +11,7 @@ There are two ways to run it:
 | Installs anything | no | yes, with sudo |
 | Kind of camera | PipeWire, or a USB webcam after a password prompt | USB webcam, `/dev/videoN` |
 | Seen by | apps that support PipeWire cameras, or every app | every app |
-| Available | while its window is open | always |
+| Available | while it runs; closing the window keeps it in the tray | always |
 
 Only root can create a `/dev/videoN`. For that, click **Show in all apps** in the AppImage. It
 asks for your password then and each time it starts, until you turn it off. Nothing is installed.
@@ -21,7 +21,9 @@ asks for your password then and each time it starts, until you turn it off. Noth
     make appimage                    # or: APPIMAGETOOL=/path/to/appimagetool-x86_64.AppImage make appimage
     ./Phone_Webcam-x86_64.AppImage
 
-The camera is called "Phone Webcam". Keep the window open (minimised is fine) while using it. Settings are in
+The camera is called "Phone Webcam". Closing the window keeps the app in the tray, so apps can still use the
+camera; quit it from the tray icon's menu. Starting it again brings the window back instead of opening a
+second camera. Settings are in
 `~/.config/droidcam-uvc.conf`. Without "Show in
 all apps", some apps need a switch turned on first:
 

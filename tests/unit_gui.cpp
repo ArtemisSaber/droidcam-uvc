@@ -1,5 +1,6 @@
-// The settings file and the "Show in all apps" flow. The programs the window starts are replaced by
-// scripts next to this test, which only write down that they were called.
+// The settings file, the "Show in all apps" flow, the lock that keeps one instance running, and the
+// tray that outlives the window. The programs the window starts are replaced by scripts next to this
+// test, which only write down that they were called.
 #define GUI_TEST
 #include "../gui.cpp"
 #include "check.h"
@@ -75,6 +76,48 @@ static void testAllApps(const QString &conf, const QString &calls)
     waitFor([] { return false; }, 1000); CHECK(count("webcam") == 1);
 }
 
+static void testInstance(const QTemporaryDir &dir)
+{
+    const QString path = dir.filePath("instance.sock");
+    const int first = instanceLock(path);
+    CHECK(first >= 0 && first != 1);                     // we hold the socket (1 would mean "already running")
+    CHECK(instanceLock(path) == 1);                       // a second start is handed over
+    ::close(first);
+    const int again = instanceLock(path);                 // the socket of an instance that died is taken over
+    CHECK(again >= 0 && again != 1);
+    CHECK(instanceLock(path) == 1);                       // and it is listening
+    ::close(again);
+}
+
+// The tray: with none, closing the window is the end; with one, the window goes to the tray and
+// comes back from the menu or a click on the icon.
+static void testTray()
+{
+    Window w; w.show();
+    CHECK(!w.tray);                                        // no tray host here: the constructor left none
+    CHECK(w.close());                                      // so closing the window closes the app
+    w.show();
+
+    w.makeTray();                                          // what the constructor does where the desktop has a tray
+    CHECK(w.tray && w.tray->toolTip() == "Phone Webcam");
+    CHECK(!qApp->quitOnLastWindowClosed());                // closing the window is not quitting
+    auto *menu = w.tray->contextMenu();
+    CHECK(menu && menu->actions().size() == 2);
+    CHECK(menu->actions().at(0)->text() == "Show window");
+    CHECK(menu->actions().at(1)->text() == "Quit");
+
+    CHECK(!w.close());                                     // the window goes to the tray instead
+    CHECK(w.isHidden());
+    menu->actions().at(0)->trigger();                      // "Show window" brings it back
+    CHECK(w.isVisible());
+    w.tray->activated(QSystemTrayIcon::Trigger);           // a click on the icon hides what is showing
+    CHECK(w.isHidden());
+    w.tray->activated(QSystemTrayIcon::Trigger);           // and brings it back
+    CHECK(w.isVisible());
+    w.tray->activated(QSystemTrayIcon::Context);           // a right-click is not a click
+    CHECK(w.isVisible());
+}
+
 int main(int argc, char **argv)
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -88,6 +131,6 @@ int main(int argc, char **argv)
 
     prepareStandalone();
     CHECK(QFile::exists(conf)); CHECK(!(QFile::permissions(conf) & (QFile::ReadGroup | QFile::ReadOther)));
-    testConfig(conf); testCenterStage(conf); testAllApps(conf, calls);
+    testConfig(conf); testCenterStage(conf); testAllApps(conf, calls); testInstance(dir); testTray();
     return finish("gui");
 }
